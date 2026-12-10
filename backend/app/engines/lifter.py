@@ -52,16 +52,20 @@ def _lift_instruction(ins: InstructionItem, last_cmp: str | None) -> tuple[str, 
         if len(ops) == 2:
             expr = f"{ops[0]} __OP__ 0" if ops[0] == ops[1] else f"({ops[0]} & {ops[1]}) __OP__ 0"
             return f"// test({ops[0]}, {ops[1]})", expr
+    if m in ("cbz", "cbnz") and len(ops) >= 2:
+        sym = "==" if m == "cbz" else "!="
+        target = ops[-1].lstrip("#")
+        return f"if ({ops[0]} {sym} 0) goto L_{target};", None
     if m in COND_MAP:
         sym = COND_MAP[m]
         cond = last_cmp.replace("__OP__", sym) if last_cmp else f"flags_{m}"
-        target = ops[0] if ops else "?"
+        target = (ops[-1] if ops else "?").lstrip("#")
         return f"if ({cond}) goto L_{target};", None
     if m in ("jmp", "b"):
-        target = ops[0] if ops else "?"
+        target = (ops[-1] if ops else "?").lstrip("#")
         return f"goto L_{target};", None
     if m in ("call", "bl"):
-        target = ops[0] if ops else "?"
+        target = (ops[-1] if ops else "?").lstrip("#")
         return f"ret_val = fn_{target}();", None
     if m in ("ret", "retq", "retn"):
         return "return rax / x0;", None

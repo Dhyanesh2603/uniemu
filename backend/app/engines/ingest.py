@@ -97,13 +97,29 @@ def _detect_pe_arch(binary: lief.PE.Binary) -> tuple[Literal["x86_64", "x86", "a
     return "unknown", 64
 
 
+def _detect_macho_arch(binary: lief.MachO.Binary) -> tuple[Literal["x86_64", "x86", "arm64", "arm", "mips", "unknown"], int]:
+    cpu = binary.header.cpu_type
+    if cpu == lief.MachO.Header.CPU_TYPE.X86_64:
+        return "x86_64", 64
+    if cpu == lief.MachO.Header.CPU_TYPE.X86:
+        return "x86", 32
+    if cpu == lief.MachO.Header.CPU_TYPE.ARM64:
+        return "arm64", 64
+    if cpu == lief.MachO.Header.CPU_TYPE.ARM:
+        return "arm", 32
+    return "unknown", 64
+
+
 def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBinary:
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    lief_bin = lief.parse(list(raw_bytes))
+    lief_bin = lief.parse(raw_bytes)
+    if isinstance(lief_bin, lief.MachO.FatBinary) and len(lief_bin) > 0:
+        lief_bin = lief_bin.at(0)
 
     sections: list[SectionInfo] = []
     section_bytes: dict[str, tuple[int, int, bytes]] = {}
     symbols: list[SymbolInfo] = []
+    seen_sym_addrs: set[int] = set()
     imports: list[str] = []
     exports: list[SymbolInfo] = []
     strings: list[StringInfo] = []
@@ -125,11 +141,11 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
         mitigations = MitigationsInfo(
             nx=bool(lief_bin.has_nx),
             pie=bool(lief_bin.is_pie),
-            relro=str(lief_bin.relro).split(".")[-1] if hasattr(lief_bin, "relro") else None,
+            relro=None,
         )
 
         for sec in lief_bin.sections:
-            if not sec.name or sec.size == 0:
+            if not sec.name or (sec.size == 0 and len(sec.content) == 0):
                 continue
             data = bytes(sec.content)
             ent = shannon_entropy(data)
@@ -140,6 +156,7 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
             perms = ("r" if is_alloc else "-") + ("w" if is_write else "-") + ("x" if is_exec else "-")
             vaddr = int(sec.virtual_address)
             off = int(sec.file_offset)
+            vsize = max(len(data), int(sec.size))
             sections.append(
                 SectionInfo(
                     name=sec.name,
@@ -147,6 +164,7 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
                     vaddr_hex=hex(vaddr),
                     offset=off,
                     size=len(data),
+                    virtual_size=vsize,
                     permissions=perms,
                     entropy=ent,
                     is_executable=is_exec,
@@ -157,43 +175,80 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
             if not is_exec and is_alloc and len(strings) < 300:
                 strings.extend(extract_strings(sec.name, vaddr, off, data))
 
-        for sym in lief_bin.symtab_symbols:
-            if sym.name and sym.value and sym.type == lief.ELF.Symbol.TYPE.FUNC:
-                symbols.append(
-                    SymbolInfo(
-                        name=sym.name,
-                        vaddr=int(sym.value),
-                        vaddr_hex=hex(int(sym.value)),
-                        size=int(sym.size),
-                        kind="function",
+        # Fallback to PT_LOAD segments if section headers were stripped
+        if not sections:
+            for idx, seg in enumerate(lief_bin.segments):
+                if seg.type != lief.ELF.Segment.TYPE.LOAD:
+                    continue
+                data = bytes(seg.content)
+                name = f"PT_LOAD_{idx}"
+                vaddr = int(seg.virtual_address)
+                off = int(seg.file_offset)
+                vsize = max(len(data), int(seg.virtual_size))
+                is_exec = bool(int(seg.flags) & int(lief.ELF.Segment.FLAGS.X))
+                is_write = bool(int(seg.flags) & int(lief.ELF.Segment.FLAGS.W))
+                is_read = bool(int(seg.flags) & int(lief.ELF.Segment.FLAGS.R))
+                perms = ("r" if is_read else "-") + ("w" if is_write else "-") + ("x" if is_exec else "-")
+                ent = shannon_entropy(data)
+                sections.append(
+                    SectionInfo(
+                        name=name,
+                        vaddr=vaddr,
+                        vaddr_hex=hex(vaddr),
+                        offset=off,
+                        size=len(data),
+                        virtual_size=vsize,
+                        permissions=perms,
+                        entropy=ent,
+                        is_executable=is_exec,
+                        is_packed_suspect=ent >= 7.2,
                     )
                 )
+                section_bytes[name] = (vaddr, off, data)
+
+        for sym in list(lief_bin.symtab_symbols) + list(lief_bin.dynamic_symbols):
+            if sym.name and sym.value and sym.type == lief.ELF.Symbol.TYPE.FUNC:
+                addr = int(sym.value)
+                if addr not in seen_sym_addrs:
+                    seen_sym_addrs.add(addr)
+                    symbols.append(
+                        SymbolInfo(
+                            name=sym.name,
+                            vaddr=addr,
+                            vaddr_hex=hex(addr),
+                            size=int(sym.size),
+                            kind="function",
+                        )
+                    )
         for imp in lief_bin.imported_functions:
             if imp.name:
                 imports.append(imp.name)
         for exp in lief_bin.exported_functions:
-            if exp.name:
+            if exp.name and exp.address:
+                addr = int(exp.address)
                 exports.append(
-                    SymbolInfo(
-                        name=exp.name,
-                        vaddr=int(exp.address),
-                        vaddr_hex=hex(int(exp.address)),
-                        kind="export",
-                    )
+                    SymbolInfo(name=exp.name, vaddr=addr, vaddr_hex=hex(addr), kind="export")
                 )
+                if addr not in seen_sym_addrs:
+                    seen_sym_addrs.add(addr)
+                    symbols.append(
+                        SymbolInfo(name=exp.name, vaddr=addr, vaddr_hex=hex(addr), kind="function")
+                    )
 
     elif isinstance(lief_bin, lief.PE.Binary):
         fmt = "PE"
         arch, bits = _detect_pe_arch(lief_bin)
         image_base = int(lief_bin.optional_header.imagebase)
-        entry_point = image_base + int(lief_bin.optional_header.addressof_entrypoint)
+        entry_rva = int(lief_bin.optional_header.addressof_entrypoint)
+        entry_point = (image_base + entry_rva) if entry_rva else 0
         mitigations = MitigationsInfo(
             nx=bool(lief_bin.has_nx),
             aslr=bool(lief_bin.optional_header.has(lief.PE.OptionalHeader.DLL_CHARACTERISTICS.DYNAMIC_BASE)),
         )
 
-        for sec in lief_bin.sections:
+        for idx, sec in enumerate(lief_bin.sections):
             data = bytes(sec.content)
+            sec_name = sec.name.strip("\x00") or f".sec{idx}"
             ent = shannon_entropy(data)
             is_exec = bool(sec.has_characteristic(lief.PE.Section.CHARACTERISTICS.MEM_EXECUTE))
             is_write = bool(sec.has_characteristic(lief.PE.Section.CHARACTERISTICS.MEM_WRITE))
@@ -201,22 +256,24 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
             perms = ("r" if is_read else "-") + ("w" if is_write else "-") + ("x" if is_exec else "-")
             vaddr = image_base + int(sec.virtual_address)
             off = int(sec.pointerto_raw_data)
+            vsize = max(len(data), int(sec.virtual_size))
             sections.append(
                 SectionInfo(
-                    name=sec.name,
+                    name=sec_name,
                     vaddr=vaddr,
                     vaddr_hex=hex(vaddr),
                     offset=off,
                     size=len(data),
+                    virtual_size=vsize,
                     permissions=perms,
                     entropy=ent,
                     is_executable=is_exec,
                     is_packed_suspect=ent >= 7.2,
                 )
             )
-            section_bytes[sec.name] = (vaddr, off, data)
+            section_bytes[sec_name] = (vaddr, off, data)
             if not is_exec and len(strings) < 300:
-                strings.extend(extract_strings(sec.name, vaddr, off, data))
+                strings.extend(extract_strings(sec_name, vaddr, off, data))
 
         for imp in lief_bin.imports:
             for entry in imp.entries:
@@ -224,17 +281,59 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
                     imports.append(f"{imp.name}!{entry.name}")
         if lief_bin.has_exports:
             for exp in lief_bin.get_export().entries:
-                if exp.name:
-                    addr = image_base + int(exp.address)
-                    exports.append(
-                        SymbolInfo(name=exp.name, vaddr=addr, vaddr_hex=hex(addr), kind="export")
-                    )
+                if exp.is_forwarded or not exp.address or not exp.name:
+                    continue
+                addr = image_base + int(exp.address)
+                exports.append(
+                    SymbolInfo(name=exp.name, vaddr=addr, vaddr_hex=hex(addr), kind="export")
+                )
+                if addr not in seen_sym_addrs:
+                    seen_sym_addrs.add(addr)
                     symbols.append(
                         SymbolInfo(name=exp.name, vaddr=addr, vaddr_hex=hex(addr), kind="function")
                     )
 
+    elif isinstance(lief_bin, lief.MachO.Binary):
+        fmt = "MACHO"
+        arch, bits = _detect_macho_arch(lief_bin)
+        image_base = int(lief_bin.imagebase or 0x100000000)
+        entry_point = int(lief_bin.entrypoint or 0)
+        mitigations = MitigationsInfo(nx=bool(lief_bin.has_nx), pie=bool(lief_bin.is_pie))
+
+        for idx, sec in enumerate(lief_bin.sections):
+            data = bytes(sec.content)
+            sec_name = sec.name or f"__sec{idx}"
+            ent = shannon_entropy(data)
+            vaddr = int(sec.virtual_address)
+            off = int(sec.offset)
+            vsize = max(len(data), int(sec.size))
+            is_exec = bool(sec.name == "__text" or (sec.segment_name == "__TEXT" and "text" in sec.name.lower()))
+            perms = "r-x" if is_exec else "r--"
+            sections.append(
+                SectionInfo(
+                    name=sec_name,
+                    vaddr=vaddr,
+                    vaddr_hex=hex(vaddr),
+                    offset=off,
+                    size=len(data),
+                    virtual_size=vsize,
+                    permissions=perms,
+                    entropy=ent,
+                    is_executable=is_exec,
+                    is_packed_suspect=ent >= 7.2,
+                )
+            )
+            section_bytes[sec_name] = (vaddr, off, data)
+            if not is_exec and len(strings) < 300:
+                strings.extend(extract_strings(sec_name, vaddr, off, data))
+
+        for sym in lief_bin.symbols:
+            if sym.name and sym.value and sym.value not in seen_sym_addrs:
+                addr = int(sym.value)
+                seen_sym_addrs.add(addr)
+                symbols.append(SymbolInfo(name=sym.name, vaddr=addr, vaddr_hex=hex(addr), kind="function"))
+
     else:
-        # Raw shellcode / flat binary fallback
         fmt = "RAW"
         ent = shannon_entropy(raw_bytes)
         sections.append(
@@ -244,6 +343,7 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
                 vaddr_hex=hex(entry_point),
                 offset=0,
                 size=len(raw_bytes),
+                virtual_size=len(raw_bytes),
                 permissions="rwx",
                 entropy=ent,
                 is_executable=True,
@@ -253,9 +353,7 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
         section_bytes[".raw"] = (entry_point, 0, raw_bytes)
         strings.extend(extract_strings(".raw", entry_point, 0, raw_bytes))
 
-    # Ensure entry point is always listed as a known function if symbols are stripped
-    known_addrs = {s.vaddr for s in symbols}
-    if entry_point and entry_point not in known_addrs:
+    if entry_point and entry_point not in seen_sym_addrs:
         symbols.insert(
             0,
             SymbolInfo(

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
-from pydantic import BaseModel, Field
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class SectionInfo(BaseModel):
@@ -12,6 +12,7 @@ class SectionInfo(BaseModel):
     vaddr_hex: str
     offset: int
     size: int
+    virtual_size: int = 0
     permissions: str
     entropy: float
     is_executable: bool
@@ -128,19 +129,49 @@ class CallGraphResponse(BaseModel):
 
 
 class MemoryInputSpec(BaseModel):
-    register: str
-    utf8: str | None = None
-    hex_bytes: str | None = None
+    model_config = ConfigDict(populate_by_name=True)
+
+    reg: str = Field(alias="register", min_length=1, max_length=16)
+    utf8: str | None = Field(default=None, max_length=4096)
+    hex_bytes: str | None = Field(default=None, max_length=8192)
+
+    @field_validator("hex_bytes")
+    @classmethod
+    def validate_hex_bytes(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip().replace(" ", "")
+        if cleaned.lower().startswith("0x"):
+            cleaned = cleaned[2:]
+        if not cleaned:
+            return ""
+        try:
+            bytes.fromhex(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Invalid hex_bytes: {exc}") from exc
+        return cleaned
 
 
 class EmulateRequest(BaseModel):
-    start_addr: int
-    end_addr: int | None = None
+    start_addr: int = Field(ge=0)
+    end_addr: int | None = Field(default=None, ge=0)
     registers: dict[str, int] = Field(default_factory=dict)
-    memory_inputs: list[MemoryInputSpec] = Field(default_factory=list)
-    max_instructions: int = Field(default=5000, ge=1, le=100_000)
-    timeout_ms: int = Field(default=3000, ge=100, le=10_000)
+    memory_inputs: list[MemoryInputSpec] = Field(default_factory=list, max_length=16)
+    max_instructions: int = Field(default=5000, ge=1, le=20_000)
+    timeout_ms: int = Field(default=3000, ge=50, le=10_000)
     use_patched: bool = True
+
+    @field_validator("registers")
+    @classmethod
+    def validate_registers(cls, regs: dict[str, int]) -> dict[str, int]:
+        if len(regs) > 32:
+            raise ValueError("Too many register overrides (max 32).")
+        out: dict[str, int] = {}
+        for k, v in regs.items():
+            if not (-(1 << 63) <= v < (1 << 64)):
+                raise ValueError(f"Register '{k}' value out of 64-bit range.")
+            out[k] = v & ((1 << 64) - 1)
+        return out
 
 
 class MemoryWriteEvent(BaseModel):
@@ -164,7 +195,7 @@ class TraceStep(BaseModel):
 class EmulateResponse(BaseModel):
     binary_id: str
     start_hex: str
-    exit_reason: Literal["returned", "end_addr", "max_instructions", "error"]
+    exit_reason: Literal["returned", "end_addr", "max_instructions", "timeout", "interrupt", "error"]
     error: str | None = None
     steps_executed: int
     initial_registers: dict[str, str]
@@ -175,8 +206,8 @@ class EmulateResponse(BaseModel):
 
 
 class PatchPreviewRequest(BaseModel):
-    addr: int
-    asm: str
+    addr: int = Field(ge=0)
+    asm: str = Field(min_length=1, max_length=256)
 
 
 class PatchPreviewResponse(BaseModel):
@@ -194,9 +225,9 @@ class PatchPreviewResponse(BaseModel):
 
 
 class PatchApplyRequest(BaseModel):
-    addr: int
-    asm: str
-    note: str = ""
+    addr: int = Field(ge=0)
+    asm: str = Field(min_length=1, max_length=256)
+    note: str = Field(default="", max_length=512)
     verify_emulate: EmulateRequest | None = None
 
 

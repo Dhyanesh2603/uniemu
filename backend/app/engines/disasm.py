@@ -35,7 +35,10 @@ X86_UNCOND_JUMPS = {"jmp", "jmpq", "b"}
 X86_COND_JUMPS = {
     "je", "jne", "jz", "jnz", "jg", "jge", "jl", "jle",
     "ja", "jae", "jb", "jbe", "js", "jns", "jo", "jno", "jp", "jnp",
-    "b.eq", "b.ne", "b.gt", "b.ge", "b.lt", "b.le", "cbz", "cbnz",
+    "loop", "loope", "loopne", "jecxz", "jrcxz",
+    "b.eq", "b.ne", "b.gt", "b.ge", "b.lt", "b.le",
+    "b.hi", "b.hs", "b.lo", "b.ls", "b.cs", "b.cc", "b.mi", "b.pl", "b.vs", "b.vc",
+    "cbz", "cbnz", "tbz", "tbnz",
 }
 X86_RETURNS = {"ret", "retq", "retn", "iret", "iretq"}
 X86_CALLS = {"call", "callq", "bl"}
@@ -66,8 +69,8 @@ def get_capstone(arch: str, endian: str = "little") -> Cs:
 
 
 def _parse_imm_target(op_str: str) -> int | None:
-    s = op_str.strip().lstrip("#")
-    if s.startswith("0x") or s.startswith("-0x"):
+    s = op_str.split(",")[-1].strip().lstrip("#")
+    if s.lower().startswith("0x") or s.lower().startswith("-0x"):
         try:
             return int(s, 16)
         except ValueError:
@@ -92,6 +95,7 @@ def _disassemble_function_region(
     max_len = func_size if func_size > 0 else min(512, len(code) - offset)
     slice_bytes = code[offset : offset + max_len]
     insns: list[InstructionItem] = []
+    max_forward_target = func_addr
 
     for ins in md.disasm(slice_bytes, func_addr):
         item = InstructionItem(
@@ -104,8 +108,14 @@ def _disassemble_function_region(
             is_patched=ins.address in patched_addrs,
         )
         insns.append(item)
-        # If size wasn't explicitly known, stop cleanly after a ret + trailing nop padding
-        if func_size == 0 and ins.mnemonic in X86_RETURNS:
+        mnem = ins.mnemonic.lower()
+        if func_size == 0 and (mnem in X86_COND_JUMPS or mnem in X86_UNCOND_JUMPS):
+            target = _parse_imm_target(ins.op_str)
+            if target is not None and func_addr <= target < func_addr + max_len:
+                if target > max_forward_target:
+                    max_forward_target = target
+        # Stop at ret only once we have passed all discovered local forward branch targets
+        if func_size == 0 and mnem in X86_RETURNS and ins.address >= max_forward_target:
             break
 
     return insns
