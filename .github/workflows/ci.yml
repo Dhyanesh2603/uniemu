@@ -21,7 +21,7 @@ jobs:
         working-directory: backend
         run: |
           python fixtures/build_fixtures.py
-          pytest tests/ -v
+          python -m pytest tests/ -v
 
   frontend:
     runs-on: ubuntu-latest
