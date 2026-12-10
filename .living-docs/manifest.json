@@ -1,0 +1,231 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-10T02:32:35.111Z",
+  "project": {
+    "name": "universal-emulator",
+    "description": "",
+    "version": "",
+    "languages": [
+      "Python",
+      "TypeScript"
+    ],
+    "frameworks": [],
+    "scripts": {},
+    "packageManager": null
+  },
+  "endpoints": [
+    {
+      "method": "GET",
+      "path": "/{full_path:path}",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/artifacts",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/callgraph",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/{binary_id}/carve",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/diff",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/{binary_id}/emulate",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/export",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/{binary_id}/extract-apk-lib",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/functions/{addr}/cfg",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/functions/{addr}/pseudocode",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/functions",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/hex",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/overview",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/{binary_id}/patch/apply",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/{binary_id}/patch/preview",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/binaries/{binary_id}/patches/{patch_id}",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/patches",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries/{binary_id}/report",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/{binary_id}/solve",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/compare",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/demo",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/upload",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/binaries",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "GET",
+      "path": "/api/health",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    }
+  ],
+  "schemas": [],
+  "envVars": [],
+  "deployments": [
+    {
+      "platform": "GitHub Actions",
+      "file": ".github/workflows/ci.yml"
+    },
+    {
+      "platform": "Docker Compose",
+      "file": "docker-compose.yml"
+    },
+    {
+      "platform": "Docker",
+      "file": "Dockerfile"
+    }
+  ],
+  "owners": {
+    "codeowners": [],
+    "gitContributors": [],
+    "latestCommit": null
+  },
+  "structure": [
+    {
+      "path": ".github/",
+      "children": [
+        "workflows/"
+      ]
+    },
+    {
+      "path": "backend/",
+      "children": [
+        ".pytest_cache/",
+        "app/",
+        "data/",
+        "fixtures/",
+        "pyproject.toml",
+        "tests/",
+        "universal_emulator_backend.egg-info/"
+      ]
+    },
+    {
+      "path": "frontend/",
+      "children": [
+        "index.html",
+        "package-lock.json",
+        "package.json",
+        "src/",
+        "tsconfig.json",
+        "tsconfig.tsbuildinfo",
+        "vite.config.ts"
+      ]
+    },
+    {
+      "path": ".gitignore"
+    },
+    {
+      "path": "docker-compose.yml"
+    },
+    {
+      "path": "Dockerfile"
+    },
+    {
+      "path": "LICENSE"
+    },
+    {
+      "path": "README.md"
+    }
+  ],
+  "runtime": null
+}
