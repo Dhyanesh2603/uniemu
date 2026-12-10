@@ -1,0 +1,14 @@
+services:
+  universal-emulator:
+    build: .
+    container_name: universal-emulator
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ue_data:/app/backend/data
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  ue_data:
