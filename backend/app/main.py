@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
 from pathlib import Path
 from fastapi import FastAPI, File, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,28 +37,63 @@ from app.models.schemas import (
     PatchRecord,
 )
 
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 
-def create_app(db_path: Path | None = None) -> FastAPI:
+
+def sanitize_filename(name: str | None) -> str:
+    base = Path(name or "binary.bin").name
+    cleaned = SAFE_NAME_RE.sub("_", base).strip("._")
+    if not cleaned:
+        return "binary.bin"
+    return cleaned[:128]
+
+
+def parse_address(raw: str) -> int:
+    try:
+        val = int(raw.strip(), 0)
+        if val < 0:
+            raise ValueError("negative")
+        return val
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid address format: '{raw}'.") from exc
+
+
+def create_app(db_path: Path | None = None, dist_dir_override: Path | None = None) -> FastAPI:
     app = FastAPI(
         title="Universal Emulator API",
-        version="0.1.0",
+        version="1.0.0",
         description="100% Pure Deterministic Binary Analysis, Time-Travel Emulation & Live Patching Engine",
     )
 
+    env_origins = os.environ.get("UE_ALLOWED_ORIGINS")
+    allowed_origins = (
+        [o.strip() for o in env_origins.split(",") if o.strip()]
+        if env_origins is not None
+        else ["http://127.0.0.1:5173", "http://localhost:5173"]
+    )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type"],
     )
 
     store = WorkspaceStore(db_path=db_path)
     app.state.store = store
 
+    def _mapped_sections(session_obj: object, use_patched: bool = True) -> list[tuple[int, bytes, int]]:
+        src = session_obj.patched_bytes if use_patched else session_obj.parsed.raw_bytes  # type: ignore[attr-defined]
+        return [
+            (s.vaddr, src[s.offset : s.offset + s.size], s.virtual_size or s.size)
+            for s in session_obj.parsed.overview.sections  # type: ignore[attr-defined]
+            if s.vaddr > 0 and (s.size > 0 or s.virtual_size > 0)
+        ]
+
     @app.get("/api/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "engine": "deterministic-zero-ai", "version": "0.1.0"}
+        return {"status": "ok", "engine": "deterministic-zero-ai", "version": "1.0.0"}
 
     @app.get("/api/binaries")
     def list_binaries() -> list[dict[str, str]]:
@@ -63,12 +101,21 @@ def create_app(db_path: Path | None = None) -> FastAPI:
 
     @app.post("/api/binaries/upload", response_model=BinaryOverview)
     async def upload_binary(file: UploadFile = File(...)) -> BinaryOverview:
-        raw = await file.read()
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Binary exceeds 50 MB V1 limit.")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
         if not raw:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-        if len(raw) > 50 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Binary exceeds 50 MB V1 limit.")
-        session = store.add_binary(file.filename or "binary.bin", raw)
+        safe_name = sanitize_filename(file.filename)
+        session = store.add_binary(safe_name, raw)
         return session.parsed.overview
 
     @app.post("/api/binaries/demo", response_model=BinaryOverview)
@@ -83,7 +130,8 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         }
         if name not in allowed:
             raise HTTPException(status_code=400, detail=f"Unknown demo binary. Choose from {sorted(allowed)}")
-        fixtures_dir = Path(__file__).resolve().parents[1] / "fixtures"
+        env_fixtures = os.environ.get("UE_FIXTURES_DIR")
+        fixtures_dir = Path(env_fixtures) if env_fixtures else (Path(__file__).resolve().parents[1] / "fixtures")
         fixture_path = fixtures_dir / name
         if not fixture_path.exists():
             from fixtures.build_fixtures import build_all_fixtures
@@ -113,14 +161,26 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         session = store.get_session(binary_id)
         if not session:
             raise HTTPException(status_code=404, detail="Binary not found.")
-        try:
-            int_addr = int(addr, 16) if addr.startswith("0x") else int(addr)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid address format.")
+        int_addr = parse_address(addr)
         cfg = session.disasm.functions.get(int_addr)
         if not cfg:
             raise HTTPException(status_code=404, detail=f"Function at {hex(int_addr)} not found.")
         return cfg
+
+    @app.get("/api/binaries/{binary_id}/functions/{addr}/pseudocode")
+    def get_function_pseudocode(binary_id: str, addr: str) -> dict[str, object]:
+        session = store.get_session(binary_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Binary not found.")
+        int_addr = parse_address(addr)
+        cfg = session.disasm.functions.get(int_addr)
+        if not cfg:
+            raise HTTPException(status_code=404, detail=f"Function at {hex(int_addr)} not found.")
+        return {
+            "binary_id": binary_id,
+            "function_name": cfg.function.name,
+            "lines": lift_function_pseudocode(cfg.function.name, cfg.blocks),
+        }
 
     @app.get("/api/binaries/{binary_id}/callgraph", response_model=CallGraphResponse)
     def get_callgraph(binary_id: str) -> CallGraphResponse:
@@ -134,17 +194,11 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         session = store.get_session(binary_id)
         if not session:
             raise HTTPException(status_code=404, detail="Binary not found.")
-        source_bytes = session.patched_bytes if req.use_patched else session.parsed.raw_bytes
-        mapped = [
-            (s.vaddr, source_bytes[s.offset : s.offset + s.size])
-            for s in session.parsed.overview.sections
-            if s.vaddr > 0 and s.size > 0
-        ]
         return emulate_function(
             binary_id=binary_id,
             arch=session.parsed.overview.arch,
             endian=session.parsed.overview.endian,
-            mapped_sections=mapped,
+            mapped_sections=_mapped_sections(session, use_patched=req.use_patched),
             req=req,
         )
 
@@ -161,10 +215,11 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         if not session:
             raise HTTPException(status_code=404, detail="Binary not found.")
         section_map = [(s.vaddr, s.offset, s.size) for s in session.parsed.overview.sections]
+        # Compute against raw_bytes so re-patching the same address preserves original instruction slot size
         return preview_patch(
             arch=session.parsed.overview.arch,
             endian=session.parsed.overview.endian,
-            binary_bytes=session.patched_bytes,
+            binary_bytes=session.parsed.raw_bytes,
             section_map=section_map,
             addr=req.addr,
             asm_code=req.asm,
@@ -179,7 +234,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         prev = preview_patch(
             arch=session.parsed.overview.arch,
             endian=session.parsed.overview.endian,
-            binary_bytes=session.patched_bytes,
+            binary_bytes=session.parsed.raw_bytes,
             section_map=section_map,
             addr=req.addr,
             asm_code=req.asm,
@@ -198,27 +253,18 @@ def create_app(db_path: Path | None = None) -> FastAPI:
 
         emu_result: EmulateResponse | None = None
         if req.verify_emulate is not None:
-            mapped = [
-                (s.vaddr, updated_session.patched_bytes[s.offset : s.offset + s.size])
-                for s in updated_session.parsed.overview.sections
-                if s.vaddr > 0 and s.size > 0
-            ]
             emu_result = emulate_function(
                 binary_id=binary_id,
                 arch=updated_session.parsed.overview.arch,
                 endian=updated_session.parsed.overview.endian,
-                mapped_sections=mapped,
+                mapped_sections=_mapped_sections(updated_session, use_patched=True),
                 req=req.verify_emulate,
             )
             verified = emu_result.exit_reason in ("returned", "end_addr")
-            summary = f"exit={emu_result.exit_reason}, steps={emu_result.steps_executed}, rax={emu_result.final_registers.get('rax', 'n/a')}"
-            # Update record verification status in DB
-            with store._connect() as conn:
-                conn.execute(
-                    "UPDATE patches SET verified = ?, verify_summary = ? WHERE id = ?",
-                    (int(verified), summary, record.id),
-                )
-            store._cache.pop(binary_id, None)
+            arch = updated_session.parsed.overview.arch
+            ret_reg = "x0" if arch == "arm64" else ("eax" if arch == "x86" else "rax")
+            summary = f"exit={emu_result.exit_reason}, steps={emu_result.steps_executed}, {ret_reg}={emu_result.final_registers.get(ret_reg, 'n/a')}"
+            store.update_patch_verification(binary_id, record.id, verified, summary)
             record.verified = verified
             record.verify_summary = summary
 
@@ -226,28 +272,12 @@ def create_app(db_path: Path | None = None) -> FastAPI:
 
     @app.delete("/api/binaries/{binary_id}/patches/{patch_id}")
     def delete_patch(binary_id: str, patch_id: int) -> dict[str, str]:
-        updated = store.delete_patch(binary_id, patch_id)
+        deleted, updated = store.delete_patch(binary_id, patch_id)
         if not updated:
             raise HTTPException(status_code=404, detail="Binary not found.")
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Patch not found.")
         return {"status": "deleted", "patch_id": str(patch_id)}
-
-    @app.get("/api/binaries/{binary_id}/functions/{addr}/pseudocode")
-    def get_function_pseudocode(binary_id: str, addr: str) -> dict[str, object]:
-        session = store.get_session(binary_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="Binary not found.")
-        try:
-            int_addr = int(addr, 16) if addr.startswith("0x") else int(addr)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid address format.")
-        cfg = session.disasm.functions.get(int_addr)
-        if not cfg:
-            raise HTTPException(status_code=404, detail=f"Function at {hex(int_addr)} not found.")
-        return {
-            "binary_id": binary_id,
-            "function_name": cfg.function.name,
-            "lines": lift_function_pseudocode(cfg.function.name, cfg.blocks),
-        }
 
     @app.get("/api/binaries/{binary_id}/hex")
     def get_hex_dump(
@@ -324,7 +354,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         if not carved:
             raise HTTPException(status_code=400, detail="Invalid carve offset.")
         filename, payload = carved
-        new_session = store.add_binary(filename, payload)
+        new_session = store.add_binary(sanitize_filename(filename), payload)
         return new_session.parsed.overview
 
     @app.post("/api/binaries/{binary_id}/extract-apk-lib", response_model=BinaryOverview)
@@ -334,36 +364,32 @@ def create_app(db_path: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Binary not found.")
         payload = extract_apk_entry(session.parsed.raw_bytes, entry)
         if not payload:
-            raise HTTPException(status_code=404, detail=f"APK entry '{entry}' not found.")
-        lib_name = Path(entry).name or "extracted.so"
+            raise HTTPException(status_code=404, detail=f"APK entry '{entry}' not found or exceeded size limit.")
+        lib_name = sanitize_filename(Path(entry).name or "extracted.so")
         new_session = store.add_binary(lib_name, payload)
         return new_session.parsed.overview
 
     @app.post("/api/binaries/{binary_id}/solve")
     def auto_solve_input(
         binary_id: str,
-        start_addr: int = Query(...),
+        start_addr: str = Query(...),
         target_return: int | None = Query(default=None),
         input_register: str | None = Query(default=None),
     ) -> dict[str, object]:
         session = store.get_session(binary_id)
         if not session:
             raise HTTPException(status_code=404, detail="Binary not found.")
-        cfg = session.disasm.functions.get(start_addr)
+        int_start = parse_address(start_addr)
+        cfg = session.disasm.functions.get(int_start)
         if not cfg:
-            raise HTTPException(status_code=404, detail=f"Function at {hex(start_addr)} not found.")
-        mapped = [
-            (s.vaddr, session.patched_bytes[s.offset : s.offset + s.size])
-            for s in session.parsed.overview.sections
-            if s.vaddr > 0 and s.size > 0
-        ]
+            raise HTTPException(status_code=404, detail=f"Function at {hex(int_start)} not found.")
         return solve_function_input(
             binary_id=binary_id,
             arch=session.parsed.overview.arch,
             endian=session.parsed.overview.endian,
             fmt=session.parsed.overview.format,
-            mapped_sections=mapped,
-            start_addr=start_addr,
+            mapped_sections=_mapped_sections(session, use_patched=True),
+            start_addr=int_start,
             blocks=cfg.blocks,
             target_return=target_return,
             input_register=input_register,
@@ -378,21 +404,30 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         target = store.get_session(target_id)
         if not base or not target:
             raise HTTPException(status_code=404, detail="One or both binaries not found.")
-        base_fns = {f.function.name: f.function for f in base.disasm.functions.values()}
-        target_fns = {f.function.name: f.function for f in target.disasm.functions.values()}
+
+        def fn_hash(cfg_obj: FunctionCFGResponse) -> str:
+            h = hashlib.sha256()
+            for bb in cfg_obj.blocks:
+                for ins in bb.instructions:
+                    h.update(ins.bytes_hex.encode("ascii"))
+            return h.hexdigest()
+
+        base_fns = {f.function.name: (f.function, fn_hash(f)) for f in base.disasm.functions.values()}
+        target_fns = {f.function.name: (f.function, fn_hash(f)) for f in target.disasm.functions.values()}
         added = sorted(set(target_fns) - set(base_fns))
         removed = sorted(set(base_fns) - set(target_fns))
         changed = [
             {
                 "name": name,
-                "base_size": base_fns[name].size,
-                "target_size": target_fns[name].size,
-                "base_insns": base_fns[name].instruction_count,
-                "target_insns": target_fns[name].instruction_count,
+                "base_size": base_fns[name][0].size,
+                "target_size": target_fns[name][0].size,
+                "base_insns": base_fns[name][0].instruction_count,
+                "target_insns": target_fns[name][0].instruction_count,
             }
             for name in sorted(set(base_fns) & set(target_fns))
-            if base_fns[name].size != target_fns[name].size
-            or base_fns[name].instruction_count != target_fns[name].instruction_count
+            if base_fns[name][0].size != target_fns[name][0].size
+            or base_fns[name][0].instruction_count != target_fns[name][0].instruction_count
+            or base_fns[name][1] != target_fns[name][1]
         ]
         return {
             "base": {"id": base_id, "filename": base.parsed.overview.filename, "sha256": base.parsed.overview.sha256},
@@ -408,9 +443,10 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         if not session:
             raise HTTPException(status_code=404, detail="Binary not found.")
         ov = session.parsed.overview
+        safe_fn = sanitize_filename(ov.filename)
         sigs = scan_embedded_signatures(session.parsed.raw_bytes)
         lines = [
-            f"# Binary Audit Report: `{ov.filename}`",
+            f"# Binary Audit Report: `{safe_fn}`",
             "",
             f"- **SHA-256:** `{ov.sha256}`",
             f"- **Format / Arch:** `{ov.format}` / `{ov.arch}` ({ov.bits}-bit, {ov.endian}-endian)",
@@ -436,7 +472,7 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         return Response(
             content=md,
             media_type="text/markdown; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="audit_{ov.filename}.md"'},
+            headers={"Content-Disposition": f'attachment; filename="audit_{safe_fn}.md"'},
         )
 
     @app.get("/api/binaries/{binary_id}/export")
@@ -444,26 +480,32 @@ def create_app(db_path: Path | None = None) -> FastAPI:
         session = store.get_session(binary_id)
         if not session:
             raise HTTPException(status_code=404, detail="Binary not found.")
-        out_name = f"patched_{session.parsed.overview.filename}"
+        safe_fn = sanitize_filename(session.parsed.overview.filename)
+        out_name = f"patched_{safe_fn}"
         return Response(
             content=session.patched_bytes,
             media_type="application/octet-stream",
             headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
         )
 
-    # Single-port production serving of React 19 SPA when frontend/dist is built
-    dist_dir = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    # Single-port production serving of React 19 SPA with strict path-traversal protection
+    env_dist = os.environ.get("UE_FRONTEND_DIST")
+    dist_dir = dist_dir_override or (Path(env_dist) if env_dist else (Path(__file__).resolve().parents[2] / "frontend" / "dist"))
     if (dist_dir / "index.html").exists():
-        assets_dir = dist_dir / "assets"
+        dist_root = dist_dir.resolve()
+        assets_dir = dist_root / "assets"
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
         @app.get("/{full_path:path}")
         def serve_spa(full_path: str) -> FileResponse:
-            target = dist_dir / full_path
-            if full_path and target.is_file():
-                return FileResponse(target)
-            return FileResponse(dist_dir / "index.html")
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found.")
+            if full_path and not full_path.startswith("/") and "\\" not in full_path:
+                candidate = (dist_root / full_path).resolve()
+                if candidate.is_relative_to(dist_root) and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(dist_root / "index.html")
 
     return app
 
