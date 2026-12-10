@@ -1,0 +1,15 @@
+.git
+.github
+.living-docs
+backend/.venv
+backend/data
+backend/.pytest_cache
+backend/*.egg-info
+**/__pycache__
+*.pyc
+*.pyo
+*.ueproj
+frontend/node_modules
+frontend/dist
+frontend/.vite
+frontend/*.tsbuildinfo

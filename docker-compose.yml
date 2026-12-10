@@ -6,6 +6,11 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ue_data:/app/backend/data
+    mem_limit: 1g
+    cpus: "2.0"
+    pids_limit: 128
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
