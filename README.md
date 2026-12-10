@@ -29,7 +29,7 @@ flowchart TD
 | `GET` | `/api/health` | Engine health & version check |
 | `GET` | `/api/binaries` | List uploaded binaries in `.ueproj` SQLite store |
 | `POST` | `/api/binaries/upload` | Ingest binary (`ELF`, `PE`, `Mach-O`, `RAW`) via LIEF + Capstone |
-| `POST` | `/api/binaries/demo` | Load golden demo (`crackme_x64.elf`, `vault_x64.exe`, `arm64_demo.elf`) |
+| `POST` | `/api/binaries/demo` | Load golden demo (`crackme_x64.elf`, `vault_x64.exe`, `arm64_demo.elf`, `router_fw.bin`, `demo_rom.gba`, `sample_app.apk`) |
 | `GET` | `/api/binaries/{binary_id}/overview` | Metadata, mitigations, sections + entropy, imports, strings |
 | `GET` | `/api/binaries/{binary_id}/functions` | Discovered functions & caller/callee metadata |
 | `GET` | `/api/binaries/{binary_id}/functions/{addr}/cfg` | Basic blocks, instructions, and CFG edges |
@@ -44,6 +44,7 @@ flowchart TD
 | `POST` | `/api/binaries/compare` | Structural function-level binary-to-binary diff |
 | `GET` | `/api/binaries/{binary_id}/report` | Download Markdown Binary Audit Report |
 | `POST` | `/api/binaries/{binary_id}/emulate` | Run function in Unicorn 2 (with optional memory buffers) & return delta time-travel trace |
+| `GET` | `/api/binaries/{binary_id}/patches` | List all applied patches & verification results for a binary |
 | `POST` | `/api/binaries/{binary_id}/patch/preview` | Assemble instruction via Keystone & preview hex + NOP padding |
 | `POST` | `/api/binaries/{binary_id}/patch/apply` | Apply overlay patch & optionally auto-verify in Unicorn 2 |
 | `DELETE` | `/api/binaries/{binary_id}/patches/{patch_id}` | Revert an applied patch |

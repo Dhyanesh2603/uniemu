@@ -280,3 +280,73 @@ def test_gba_rom_compare_audit_report_and_sqlite_persistence(tmp_path: Path) -> 
     assert len(saved_list) == 3
     reloaded = client2.get(f"/api/binaries/{elf_ov['id']}/overview").json()
     assert reloaded["sha256"] == elf_ov["sha256"]
+
+
+def test_security_and_engine_regressions(tmp_path: Path) -> None:
+    # 1. SPA path traversal protection & unmatched /api/* 404
+    fake_dist = tmp_path / "dist"
+    fake_dist.mkdir()
+    (fake_dist / "index.html").write_text("<html>SPA</html>", encoding="utf-8")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP_SECRET", encoding="utf-8")
+
+    app = create_app(db_path=tmp_path / "sec.ueproj", dist_dir_override=fake_dist)
+    client = TestClient(app)
+    assert client.get("/api/nonexistent").status_code == 404
+    trav = client.get("/..%2fsecret.txt")
+    assert "TOP_SECRET" not in trav.text
+
+    # 2. PE64 CFG must include the `.locked` basic block placed AFTER the first `ret`
+    pe_path = build_vault_pe(tmp_path / "vault_x64.exe")
+    pe_ov = client.post(
+        "/api/binaries/upload",
+        files={"file": ('evil";\r\nname.exe', pe_path.read_bytes(), "application/octet-stream")},
+    ).json()
+    # Filename must be sanitized against Content-Disposition injection
+    assert '"' not in pe_ov["filename"] and "\r" not in pe_ov["filename"]
+    pe_cfg = client.get(f"/api/binaries/{pe_ov['id']}/functions/{pe_ov['entry_point_hex']}/cfg").json()
+    assert len(pe_cfg["blocks"]) >= 3
+    assert any(e["kind"] == "branch_true" for e in pe_cfg["edges"])
+
+    # 3. Non-allocated ELF address (0x10) must NOT match .symtab; deleting missing patch -> 404
+    elf_path = build_crackme_elf(tmp_path / "crackme_x64.elf")
+    elf_ov = client.post(
+        "/api/binaries/upload",
+        files={"file": ("crackme_x64.elf", elf_path.read_bytes(), "application/octet-stream")},
+    ).json()
+    bad_prev = client.post(
+        f"/api/binaries/{elf_ov['id']}/patch/preview",
+        json={"addr": 0x10, "asm": "nop"},
+    ).json()
+    assert bad_prev["valid"] is False
+    assert client.delete(f"/api/binaries/{elf_ov['id']}/patches/99999").status_code == 404
+
+    # 4. Invalid hex_bytes returns 422 (never HTTP 500)
+    bad_hex = client.post(
+        f"/api/binaries/{elf_ov['id']}/emulate",
+        json={"start_addr": 0x401040, "memory_inputs": [{"register": "rdi", "hex_bytes": "zzzz"}]},
+    )
+    assert bad_hex.status_code == 422
+
+    # 5. Infinite loop reports `timeout` (not `end_addr`), and max_instructions=1 preserves reg_deltas
+    loop_ov = client.post(
+        "/api/binaries/upload",
+        files={"file": ("loop.bin", b"\xeb\xfe", "application/octet-stream")},
+    ).json()
+    loop_emu = client.post(
+        f"/api/binaries/{loop_ov['id']}/emulate",
+        json={"start_addr": loop_ov["entry_point"], "max_instructions": 20000, "timeout_ms": 60},
+    ).json()
+    assert loop_emu["exit_reason"] in ("timeout", "max_instructions")
+
+    one_step_ov = client.post(
+        "/api/binaries/upload",
+        files={"file": ("mov.bin", b"\xb8\x37\x13\x00\x00\xc3", "application/octet-stream")},
+    ).json()
+    one_step = client.post(
+        f"/api/binaries/{one_step_ov['id']}/emulate",
+        json={"start_addr": one_step_ov["entry_point"], "max_instructions": 1},
+    ).json()
+    assert one_step["steps_executed"] == 1
+    assert one_step["trace"][0]["reg_deltas"].get("rax") == "0x1337"
+

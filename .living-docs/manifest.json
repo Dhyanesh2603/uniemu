@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-10T02:32:35.111Z",
+  "generatedAt": "2026-12-10T18:05:00.196Z",
   "project": {
     "name": "universal-emulator",
     "description": "",
@@ -160,7 +160,32 @@
     }
   ],
   "schemas": [],
-  "envVars": [],
+  "envVars": [
+    {
+      "name": "UE_ALLOWED_ORIGINS",
+      "sources": [
+        "backend/app/main.py"
+      ]
+    },
+    {
+      "name": "UE_DATA_DIR",
+      "sources": [
+        "backend/app/db/store.py"
+      ]
+    },
+    {
+      "name": "UE_FIXTURES_DIR",
+      "sources": [
+        "backend/app/main.py"
+      ]
+    },
+    {
+      "name": "UE_FRONTEND_DIST",
+      "sources": [
+        "backend/app/main.py"
+      ]
+    }
+  ],
   "deployments": [
     {
       "platform": "GitHub Actions",
@@ -210,6 +235,9 @@
         "tsconfig.tsbuildinfo",
         "vite.config.ts"
       ]
+    },
+    {
+      "path": ".dockerignore"
     },
     {
       "path": ".gitignore"
