@@ -15,11 +15,41 @@ import type {
   SolveResponse,
 } from '../types';
 
+export interface EmulatePayload {
+  start_addr: number;
+  registers: Record<string, number>;
+  memory_inputs?: { register: string; utf8?: string; hex_bytes?: string }[];
+  max_instructions?: number;
+  use_patched?: boolean;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    let message = `HTTP ${res.status}`;
+    try {
+      const text = await res.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { detail?: string | { msg?: string }[] };
+          if (typeof parsed.detail === 'string') {
+            message = parsed.detail;
+          } else if (Array.isArray(parsed.detail) && parsed.detail[0]?.msg) {
+            message = parsed.detail.map((d) => d.msg).filter(Boolean).join('; ');
+          } else {
+            message = text;
+          }
+        } catch {
+          message = text;
+        }
+      }
+    } catch {
+      // ignore body read error
+    }
+    throw new Error(message);
+  }
+  if (res.status === 204) {
+    return undefined as T;
   }
   return res.json() as Promise<T>;
 }
@@ -40,23 +70,6 @@ export const api = {
     });
   },
 
-  getPseudocode(
-    id: string,
-    addrHex: string
-  ): Promise<{ binary_id: string; function_name: string; lines: PseudocodeLine[] }> {
-    return jsonFetch(`/api/binaries/${id}/functions/${addrHex}/pseudocode`);
-  },
-
-  getHexDump(id: string, offset = 0, length = 512): Promise<HexDumpResponse> {
-    return jsonFetch<HexDumpResponse>(
-      `/api/binaries/${id}/hex?offset=${offset}&length=${length}`
-    );
-  },
-
-  getDiff(id: string): Promise<BinaryDiffResponse> {
-    return jsonFetch<BinaryDiffResponse>(`/api/binaries/${id}/diff`);
-  },
-
   getOverview(id: string): Promise<BinaryOverview> {
     return jsonFetch<BinaryOverview>(`/api/binaries/${id}/overview`);
   },
@@ -69,20 +82,28 @@ export const api = {
     return jsonFetch<FunctionCFGResponse>(`/api/binaries/${id}/functions/${addrHex}/cfg`);
   },
 
+  getPseudocode(
+    id: string,
+    addrHex: string
+  ): Promise<{ binary_id: string; function_name: string; lines: PseudocodeLine[] }> {
+    return jsonFetch(`/api/binaries/${id}/functions/${addrHex}/pseudocode`);
+  },
+
   getCallGraph(id: string): Promise<CallGraphResponse> {
     return jsonFetch<CallGraphResponse>(`/api/binaries/${id}/callgraph`);
   },
 
-  emulate(
-    id: string,
-    payload: {
-      start_addr: number;
-      registers: Record<string, number>;
-      memory_inputs?: { register: string; utf8?: string; hex_bytes?: string }[];
-      max_instructions?: number;
-      use_patched?: boolean;
-    }
-  ): Promise<EmulateResponse> {
+  getHexDump(id: string, offset = 0, length = 512): Promise<HexDumpResponse> {
+    return jsonFetch<HexDumpResponse>(
+      `/api/binaries/${id}/hex?offset=${offset}&length=${length}`
+    );
+  },
+
+  getDiff(id: string): Promise<BinaryDiffResponse> {
+    return jsonFetch<BinaryDiffResponse>(`/api/binaries/${id}/diff`);
+  },
+
+  emulate(id: string, payload: EmulatePayload): Promise<EmulateResponse> {
     return jsonFetch<EmulateResponse>(`/api/binaries/${id}/emulate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -108,7 +129,7 @@ export const api = {
       addr: number;
       asm: string;
       note?: string;
-      verify_emulate?: { start_addr: number; registers: Record<string, number> };
+      verify_emulate?: EmulatePayload;
     }
   ): Promise<{ patch: PatchRecord; emulation?: EmulateResponse | null }> {
     return jsonFetch(`/api/binaries/${id}/patch/apply`, {
@@ -118,7 +139,7 @@ export const api = {
     });
   },
 
-  deletePatch(id: string, patchId: number): Promise<void> {
+  deletePatch(id: string, patchId: number): Promise<{ status: string; patch_id: string }> {
     return jsonFetch(`/api/binaries/${id}/patches/${patchId}`, { method: 'DELETE' });
   },
 

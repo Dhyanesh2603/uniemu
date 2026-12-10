@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Binary,
   Command,
@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { GraphCanvas } from './components/GraphCanvas';
-import { api } from './services/api';
+import { api, type EmulatePayload } from './services/api';
 import type {
   ArtifactsResponse,
   BinaryDiffResponse,
@@ -47,8 +47,9 @@ function reconstructRegistersAtStep(
 ): { regs: Record<string, string>; changed: Set<string> } {
   if (!emu) return { regs: {}, changed: new Set() };
   const regs: Record<string, string> = { ...emu.initial_registers };
+  if (emu.trace.length === 0) return { regs, changed: new Set() };
   let changed = new Set<string>();
-  const limit = Math.min(stepIdx, emu.trace.length - 1);
+  const limit = Math.max(0, Math.min(stepIdx, emu.trace.length - 1));
   for (let i = 0; i <= limit; i++) {
     const deltas = emu.trace[i]?.reg_deltas ?? {};
     for (const [k, v] of Object.entries(deltas)) {
@@ -59,6 +60,22 @@ function reconstructRegistersAtStep(
     }
   }
   return { regs, changed };
+}
+
+function parseStrictInt(raw: string, label: string): number {
+  const t = raw.trim();
+  if (!t) return 0;
+  if (/^[+-]?0x[0-9a-f]+$/i.test(t)) {
+    const val = parseInt(t, 16);
+    if (!Number.isSafeInteger(val)) throw new Error(`${label} is out of safe integer range.`);
+    return val;
+  }
+  if (/^[+-]?\d+$/.test(t)) {
+    const val = parseInt(t, 10);
+    if (!Number.isSafeInteger(val)) throw new Error(`${label} is out of safe integer range.`);
+    return val;
+  }
+  throw new Error(`Invalid integer for ${label}: "${raw}". Use decimal (42) or hex (0x2a).`);
 }
 
 export default function App() {
@@ -78,6 +95,9 @@ export default function App() {
   const [leftTab, setLeftTab] = useState<'functions' | 'sections' | 'strings' | 'patches' | 'artifacts'>('functions');
   const [centerTab, setCenterTab] = useState<'cfg' | 'synced' | 'callgraph' | 'hex'>('cfg');
   const [loading, setLoading] = useState(false);
+  const [emulating, setEmulating] = useState(false);
+  const [solving, setSolving] = useState(false);
+  const [applyingPatch, setApplyingPatch] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Command Palette (Ctrl+K) & Workspace/Compare Modal
@@ -102,67 +122,139 @@ export default function App() {
   const [patchNote, setPatchNote] = useState('Bypass branch');
   const [patchPreview, setPatchPreview] = useState<PatchPreviewResponse | null>(null);
 
-  // Ctrl+K shortcut
+  // Monotonic sequence counters to eliminate async race conditions
+  const hydrateSeqRef = useRef(0);
+  const cfgSeqRef = useRef(0);
+  const hexSeqRef = useRef(0);
+  const previewSeqRef = useRef(0);
+  const patchAsmRef = useRef(patchAsm);
+  patchAsmRef.current = patchAsm;
+
+  const resetWorkspaceState = useCallback(() => {
+    hydrateSeqRef.current += 1;
+    cfgSeqRef.current += 1;
+    hexSeqRef.current += 1;
+    previewSeqRef.current += 1;
+    setOverview(null);
+    setFunctions([]);
+    setSelectedFn(null);
+    setCfg(null);
+    setPseudoLines([]);
+    setCallGraph(null);
+    setPatches([]);
+    setHexDump(null);
+    setHexOffset(0);
+    setDiffData(null);
+    setArtifacts(null);
+    setSolveBanner(null);
+    setEmulation(null);
+    setTraceStep(0);
+    setIsPlaying(false);
+    setBufInput('');
+    setPatchAddr(null);
+    setPatchOrigText('');
+    setPatchPreview(null);
+    setCmdOpen(false);
+    setWsOpen(false);
+    setCompareResult(null);
+    setError(null);
+  }, []);
+
+  // Ctrl+K and Escape shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (!overview) return;
         e.preventDefault();
         setCmdOpen((o) => !o);
         setCmdQuery('');
       } else if (e.key === 'Escape') {
         setCmdOpen(false);
+        setWsOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [overview]);
 
-  // Auto-play time-travel scrubber
+  // Auto-play time-travel scrubber (pure timer + separate end-stop effect)
   useEffect(() => {
     if (!isPlaying || !emulation || emulation.trace.length === 0) return;
     const timer = window.setInterval(() => {
-      setTraceStep((s) => {
-        if (s >= emulation.trace.length - 1) {
-          setIsPlaying(false);
-          return s;
-        }
-        return s + 1;
-      });
+      setTraceStep((s) => Math.min(emulation.trace.length - 1, s + 1));
     }, 280);
     return () => window.clearInterval(timer);
   }, [isPlaying, emulation]);
 
+  useEffect(() => {
+    if (isPlaying && (!emulation || emulation.trace.length === 0 || traceStep >= emulation.trace.length - 1)) {
+      setIsPlaying(false);
+    }
+  }, [isPlaying, traceStep, emulation]);
+
   const loadHexAndDiff = useCallback(async (binaryId: string, offset: number) => {
-    setHexOffset(offset);
-    const [hx, df] = await Promise.all([
-      api.getHexDump(binaryId, offset, 512),
-      api.getDiff(binaryId),
-    ]);
-    setHexDump(hx);
-    setDiffData(df);
+    const seq = ++hexSeqRef.current;
+    try {
+      const [hx, df] = await Promise.all([
+        api.getHexDump(binaryId, offset, 512),
+        api.getDiff(binaryId),
+      ]);
+      if (seq !== hexSeqRef.current) return;
+      setHexOffset(offset);
+      setHexDump(hx);
+      setDiffData(df);
+    } catch (e) {
+      if (seq !== hexSeqRef.current) return;
+      setError(e instanceof Error ? e.message : String(e));
+    }
   }, []);
 
   const loadFunctionCFG = useCallback(async (binaryId: string, addrHex: string) => {
-    setSelectedFn(addrHex);
-    const [data, pseudo] = await Promise.all([
-      api.getFunctionCFG(binaryId, addrHex),
-      api.getPseudocode(binaryId, addrHex),
-    ]);
-    setCfg(data);
-    setPseudoLines(pseudo.lines);
+    const seq = ++cfgSeqRef.current;
+    try {
+      const [data, pseudo] = await Promise.all([
+        api.getFunctionCFG(binaryId, addrHex),
+        api.getPseudocode(binaryId, addrHex),
+      ]);
+      if (seq !== cfgSeqRef.current) return;
+      setSelectedFn(addrHex);
+      setCfg(data);
+      setPseudoLines(pseudo.lines);
+    } catch (e) {
+      if (seq !== cfgSeqRef.current) return;
+      setError(e instanceof Error ? e.message : String(e));
+    }
   }, []);
 
   const hydrateBinary = useCallback(
     async (ov: BinaryOverview) => {
+      const seq = ++hydrateSeqRef.current;
+      cfgSeqRef.current += 1;
+      hexSeqRef.current += 1;
+      previewSeqRef.current += 1;
+
       setOverview(ov);
+      setFunctions([]);
+      setSelectedFn(null);
+      setCfg(null);
+      setPseudoLines([]);
+      setCallGraph(null);
+      setPatches([]);
+      setHexDump(null);
+      setDiffData(null);
+      setArtifacts(null);
       setEmulation(null);
       setTraceStep(0);
       setIsPlaying(false);
       setPatchAddr(null);
+      setPatchOrigText('');
       setPatchPreview(null);
+      setBufInput('');
+      setCompareResult(null);
+      setError(null);
+      setSolveBanner(null);
       setArg1Input(ov.format === 'PE' ? '0x7a69' : ov.arch === 'arm64' ? '99' : '10');
       setArg2Input('0');
-      setSolveBanner(null);
 
       const [fns, cg, plist, arts] = await Promise.all([
         api.getFunctions(ov.id),
@@ -170,6 +262,8 @@ export default function App() {
         api.listPatches(ov.id),
         api.getArtifacts(ov.id),
       ]);
+      if (seq !== hydrateSeqRef.current) return;
+
       setFunctions(fns);
       setCallGraph(cg);
       setPatches(plist);
@@ -182,6 +276,7 @@ export default function App() {
 
       const firstExec = ov.sections.find((s) => s.is_executable);
       await loadHexAndDiff(ov.id, firstExec?.offset ?? 0);
+      if (seq !== hydrateSeqRef.current) return;
 
       if (fns.length > 0) {
         const preferred =
@@ -218,67 +313,108 @@ export default function App() {
     }
   };
 
-  const parseIntAuto = (s: string) => {
-    const t = s.trim();
-    if (!t) return 0;
-    return t.startsWith('0x') ? parseInt(t, 16) : parseInt(t, 10);
-  };
-
   const primaryArgNames = useMemo((): [string, string] => {
     if (!overview) return ['rdi', 'rsi'];
     if (overview.arch === 'arm64') return ['x0', 'x1'];
+    if (overview.arch === 'x86') return overview.format === 'PE' ? ['ecx', 'edx'] : ['edi', 'esi'];
     if (overview.format === 'PE') return ['rcx', 'rdx'];
     return ['rdi', 'rsi'];
   }, [overview]);
 
-  const handleRunEmulate = async () => {
-    if (!overview || !cfg) return;
-    try {
-      setError(null);
-      setIsPlaying(false);
+  const patchPresets = useMemo((): string[] => {
+    if (!overview) return ['nop'];
+    if (overview.arch === 'arm64') return ['nop', 'mov x0, #1', 'ret'];
+    if (overview.arch === 'x86_64' || overview.arch === 'x86') {
+      return ['nop', 'mov eax, 1', 'xor eax, eax', 'ret'];
+    }
+    return ['nop'];
+  }, [overview]);
+
+  const buildEmulatePayload = useCallback(
+    (startAddr: number): EmulatePayload => {
       const [reg1, reg2] = primaryArgNames;
-      const regs: Record<string, number> = {
-        [reg1]: parseIntAuto(arg1Input) || 0,
-        [reg2]: bufInput ? bufInput.length : parseIntAuto(arg2Input) || 0,
-      };
-      const memory_inputs = bufInput ? [{ register: reg1, utf8: bufInput }] : [];
-      const res = await api.emulate(overview.id, {
-        start_addr: cfg.function.addr,
+      const regs: Record<string, number> = {};
+      const memory_inputs: { register: string; utf8?: string }[] = [];
+
+      if (bufInput) {
+        const byteLen = new TextEncoder().encode(bufInput).length;
+        memory_inputs.push({ register: reg1, utf8: bufInput });
+        regs[reg2] = byteLen;
+      } else {
+        regs[reg1] = parseStrictInt(arg1Input, reg1);
+        regs[reg2] = parseStrictInt(arg2Input, reg2);
+      }
+
+      return {
+        start_addr: startAddr,
         registers: regs,
         memory_inputs,
         max_instructions: 5000,
         use_patched: true,
-      });
+      };
+    },
+    [primaryArgNames, arg1Input, arg2Input, bufInput]
+  );
+
+  const handleRunEmulate = async () => {
+    if (!overview || !cfg || emulating) return;
+    try {
+      setEmulating(true);
+      setError(null);
+      setIsPlaying(false);
+      const payload = buildEmulatePayload(cfg.function.addr);
+      const res = await api.emulate(overview.id, payload);
       setEmulation(res);
       setTraceStep(Math.max(0, res.trace.length - 1));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEmulating(false);
+    }
+  };
+
+  const handleOpenWorkspaces = async () => {
+    try {
+      setError(null);
+      setCompareResult(null);
+      const list = await api.listBinaries();
+      setSavedBinaries(list);
+      setWsOpen(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   };
 
-  const handleOpenWorkspaces = async () => {
-    setCompareResult(null);
-    const list = await api.listBinaries();
-    setSavedBinaries(list);
-    setWsOpen(true);
-  };
-
   const handleSwitchBinary = async (id: string) => {
-    const ov = await api.getOverview(id);
-    setWsOpen(false);
-    await hydrateBinary(ov);
+    try {
+      setLoading(true);
+      setError(null);
+      const ov = await api.getOverview(id);
+      setWsOpen(false);
+      await hydrateBinary(ov);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleCompareWith = async (targetId: string) => {
     if (!overview) return;
-    const cmp = await api.compareBinaries(overview.id, targetId);
-    setCompareResult(cmp);
+    try {
+      setError(null);
+      const cmp = await api.compareBinaries(overview.id, targetId);
+      setCompareResult(cmp);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleCarveEmbedded = async (offset: number) => {
     if (!overview) return;
     try {
       setLoading(true);
+      setError(null);
       const carvedOv = await api.carveEmbedded(overview.id, offset);
       await hydrateBinary(carvedOv);
       setCenterTab('cfg');
@@ -293,6 +429,7 @@ export default function App() {
     if (!overview) return;
     try {
       setLoading(true);
+      setError(null);
       const libOv = await api.extractApkLib(overview.id, entry);
       await hydrateBinary(libOv);
       setCenterTab('cfg');
@@ -304,12 +441,15 @@ export default function App() {
   };
 
   const handleAutoSolve = async () => {
-    if (!overview || !cfg) return;
+    if (!overview || !cfg || solving) return;
     try {
+      setSolving(true);
       setError(null);
       setSolveBanner(null);
+      setIsPlaying(false);
       const res = await api.autoSolve(overview.id, cfg.function.addr);
       if (res.solved && res.winning_input_hex) {
+        setBufInput('');
         setArg1Input(res.winning_input_hex);
         setSolveBanner(
           `SOLVED in ${res.candidates_tested} Unicorn runs: ${res.input_register}=${res.winning_input_hex} (${res.winning_input})`
@@ -323,83 +463,116 @@ export default function App() {
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSolving(false);
     }
   };
 
+  const runPreview = useCallback(async (binaryId: string, addr: number, asmText: string) => {
+    const seq = ++previewSeqRef.current;
+    if (!asmText.trim()) {
+      setPatchPreview(null);
+      return;
+    }
+    try {
+      const prev = await api.previewPatch(binaryId, addr, asmText);
+      if (seq !== previewSeqRef.current) return;
+      setPatchPreview(prev);
+    } catch {
+      if (seq !== previewSeqRef.current) return;
+      setPatchPreview(null);
+    }
+  }, []);
+
   const handleSelectInstruction = useCallback(
-    async (addr: number, mnemonic: string, opStr: string) => {
+    (addr: number, mnemonic: string, opStr: string) => {
       setPatchAddr(addr);
       setPatchOrigText(`${mnemonic} ${opStr}`.trim());
       if (overview) {
-        try {
-          const prev = await api.previewPatch(overview.id, addr, patchAsm);
-          setPatchPreview(prev);
-        } catch {
-          setPatchPreview(null);
-        }
+        void runPreview(overview.id, addr, patchAsmRef.current);
       }
     },
-    [overview, patchAsm]
+    [overview, runPreview]
   );
 
-  const handlePreviewPatch = async (asmText: string) => {
+  const handleSelectGraphFunction = useCallback(
+    (addrHex: string) => {
+      if (!overview) return;
+      void loadFunctionCFG(overview.id, addrHex);
+      setCenterTab('cfg');
+    },
+    [overview, loadFunctionCFG]
+  );
+
+  const handlePreviewPatch = (asmText: string) => {
     setPatchAsm(asmText);
-    if (!overview || patchAddr === null || !asmText.trim()) return;
-    try {
-      const prev = await api.previewPatch(overview.id, patchAddr, asmText);
-      setPatchPreview(prev);
-    } catch {
-      setPatchPreview(null);
-    }
+    if (!overview || patchAddr === null) return;
+    void runPreview(overview.id, patchAddr, asmText);
   };
 
   const handleApplyPatch = async () => {
-    if (!overview || !cfg || patchAddr === null) return;
+    if (!overview || !cfg || patchAddr === null || applyingPatch || !patchAsm.trim()) return;
     try {
+      setApplyingPatch(true);
       setError(null);
-      const [reg1, reg2] = primaryArgNames;
+      setIsPlaying(false);
+      const verifyPayload = buildEmulatePayload(cfg.function.addr);
       const res = await api.applyPatch(overview.id, {
         addr: patchAddr,
         asm: patchAsm,
         note: patchNote,
-        verify_emulate: {
-          start_addr: cfg.function.addr,
-          registers: {
-            [reg1]: parseIntAuto(arg1Input) || 0,
-            [reg2]: parseIntAuto(arg2Input) || 0,
-          },
-        },
+        verify_emulate: verifyPayload,
       });
       if (res.emulation) {
         setEmulation(res.emulation);
         setTraceStep(Math.max(0, res.emulation.trace.length - 1));
       }
-      const [ov, plist] = await Promise.all([
+      const [ov, fns, cg, plist] = await Promise.all([
         api.getOverview(overview.id),
+        api.getFunctions(overview.id),
+        api.getCallGraph(overview.id),
         api.listPatches(overview.id),
       ]);
       setOverview(ov);
+      setFunctions(fns);
+      setCallGraph(cg);
       setPatches(plist);
       await loadHexAndDiff(overview.id, hexOffset);
       if (selectedFn) {
         await loadFunctionCFG(overview.id, selectedFn);
       }
+      void runPreview(overview.id, patchAddr, patchAsm);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setApplyingPatch(false);
     }
   };
 
   const handleDeletePatch = async (patchId: number) => {
     if (!overview) return;
-    await api.deletePatch(overview.id, patchId);
-    const [ov, plist] = await Promise.all([
-      api.getOverview(overview.id),
-      api.listPatches(overview.id),
-    ]);
-    setOverview(ov);
-    setPatches(plist);
-    await loadHexAndDiff(overview.id, hexOffset);
-    if (selectedFn) await loadFunctionCFG(overview.id, selectedFn);
+    try {
+      setError(null);
+      setIsPlaying(false);
+      await api.deletePatch(overview.id, patchId);
+      setEmulation(null);
+      setTraceStep(0);
+      const [ov, fns, cg, plist] = await Promise.all([
+        api.getOverview(overview.id),
+        api.getFunctions(overview.id),
+        api.getCallGraph(overview.id),
+        api.listPatches(overview.id),
+      ]);
+      setOverview(ov);
+      setFunctions(fns);
+      setCallGraph(cg);
+      setPatches(plist);
+      await loadHexAndDiff(overview.id, hexOffset);
+      if (selectedFn) await loadFunctionCFG(overview.id, selectedFn);
+      if (patchAddr !== null) void runPreview(overview.id, patchAddr, patchAsmRef.current);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const executedAddrs = useMemo(
@@ -407,7 +580,8 @@ export default function App() {
     [emulation]
   );
 
-  const activeStepObj = emulation?.trace[traceStep] ?? null;
+  const traceLen = emulation?.trace.length ?? 0;
+  const activeStepObj = traceLen > 0 ? (emulation?.trace[Math.min(traceStep, traceLen - 1)] ?? null) : null;
   const { regs: stepRegs, changed: changedRegs } = useMemo(
     () => reconstructRegistersAtStep(emulation, traceStep),
     [emulation, traceStep]
@@ -421,7 +595,8 @@ export default function App() {
       .map((f) => ({
         label: `Function: ${f.name} (${f.addr_hex})`,
         action: () => {
-          loadFunctionCFG(overview.id, f.addr_hex);
+          void loadFunctionCFG(overview.id, f.addr_hex);
+          setCenterTab((prev) => (prev === 'synced' ? 'synced' : 'cfg'));
           setCmdOpen(false);
         },
       }));
@@ -457,13 +632,13 @@ export default function App() {
             onDrop={(e) => {
               e.preventDefault();
               const f = e.dataTransfer.files[0];
-              if (f) handleFileUpload(f);
+              if (f) void handleFileUpload(f);
             }}
             className="mt-6 flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-zinc-700 bg-zinc-950/60 p-8 transition hover:border-emerald-500/60"
           >
             <Upload className="mb-2 h-6 w-6 text-zinc-400" />
             <span className="text-sm font-medium text-zinc-200">
-              Drop any ELF, PE, Mach-O, or raw binary here
+              Drop any ELF, PE, Mach-O, APK, Firmware, or ROM here
             </span>
             <span className="mt-1 text-xs text-zinc-500">
               Zero AI · Zero Cloud · Sandboxed CPU Emulation · Live Keystone Patching
@@ -473,7 +648,7 @@ export default function App() {
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
-                if (f) handleFileUpload(f);
+                if (f) void handleFileUpload(f);
               }}
             />
           </label>
@@ -484,7 +659,7 @@ export default function App() {
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <button
-                onClick={() => handleLoadDemo('crackme_x64.elf')}
+                onClick={() => void handleLoadDemo('crackme_x64.elf')}
                 disabled={loading}
                 className="rounded-lg bg-emerald-500 px-3 py-2.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
               >
@@ -492,7 +667,7 @@ export default function App() {
                 <div className="font-mono text-[10px] opacity-80">crackme_x64.elf</div>
               </button>
               <button
-                onClick={() => handleLoadDemo('vault_x64.exe')}
+                onClick={() => void handleLoadDemo('vault_x64.exe')}
                 disabled={loading}
                 className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-50"
               >
@@ -500,7 +675,7 @@ export default function App() {
                 <div className="font-mono text-[10px] opacity-80">vault_x64.exe</div>
               </button>
               <button
-                onClick={() => handleLoadDemo('arm64_demo.elf')}
+                onClick={() => void handleLoadDemo('arm64_demo.elf')}
                 disabled={loading}
                 className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
               >
@@ -508,7 +683,7 @@ export default function App() {
                 <div className="font-mono text-[10px] opacity-80">arm64_demo.elf</div>
               </button>
               <button
-                onClick={() => handleLoadDemo('router_fw.bin')}
+                onClick={() => void handleLoadDemo('router_fw.bin')}
                 disabled={loading}
                 className="rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/15 px-3 py-2.5 text-xs font-semibold text-fuchsia-200 transition hover:bg-fuchsia-500/25 disabled:opacity-50"
               >
@@ -516,7 +691,7 @@ export default function App() {
                 <div className="font-mono text-[10px] opacity-80">router_fw.bin</div>
               </button>
               <button
-                onClick={() => handleLoadDemo('demo_rom.gba')}
+                onClick={() => void handleLoadDemo('demo_rom.gba')}
                 disabled={loading}
                 className="rounded-lg border border-violet-500/40 bg-violet-500/15 px-3 py-2.5 text-xs font-semibold text-violet-200 transition hover:bg-violet-500/25 disabled:opacity-50"
               >
@@ -524,7 +699,7 @@ export default function App() {
                 <div className="font-mono text-[10px] opacity-80">demo_rom.gba</div>
               </button>
               <button
-                onClick={() => handleLoadDemo('sample_app.apk')}
+                onClick={() => void handleLoadDemo('sample_app.apk')}
                 disabled={loading}
                 className="rounded-lg border border-teal-500/40 bg-teal-500/15 px-3 py-2.5 text-xs font-semibold text-teal-200 transition hover:bg-teal-500/25 disabled:opacity-50"
               >
@@ -535,8 +710,11 @@ export default function App() {
           </div>
 
           {error && (
-            <div className="mt-4 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300">
-              {error}
+            <div className="mt-4 flex items-center justify-between rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-left text-xs text-red-300">
+              <span>{error}</span>
+              <button onClick={() => setError(null)} className="ml-2 text-red-400 hover:text-red-200">
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
         </div>
@@ -613,8 +791,8 @@ export default function App() {
                   key={b.id}
                   className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2"
                 >
-                  <div>
-                    <div className="font-semibold text-zinc-200">
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-zinc-200">
                       {b.filename}{' '}
                       {b.id === overview.id && (
                         <span className="rounded bg-emerald-500/20 px-1.5 text-[10px] text-emerald-300">
@@ -624,17 +802,17 @@ export default function App() {
                     </div>
                     <div className="text-[10px] text-zinc-500">{b.sha256.slice(0, 24)}...</div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex shrink-0 gap-2">
                     {b.id !== overview.id && (
                       <>
                         <button
-                          onClick={() => handleSwitchBinary(b.id)}
+                          onClick={() => void handleSwitchBinary(b.id)}
                           className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
                         >
                           Open
                         </button>
                         <button
-                          onClick={() => handleCompareWith(b.id)}
+                          onClick={() => void handleCompareWith(b.id)}
                           className="inline-flex items-center gap-1 rounded bg-sky-500/20 px-2 py-1 text-[11px] text-sky-300 hover:bg-sky-500/30"
                         >
                           <GitCompare className="h-3 w-3" /> Compare
@@ -674,7 +852,7 @@ export default function App() {
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/90 px-4 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <Cpu className="h-5 w-5 text-emerald-400" />
-          <span className="font-semibold text-sm">{overview.filename}</span>
+          <span className="text-sm font-semibold">{overview.filename}</span>
           <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-xs text-emerald-300">
             {overview.format} · {overview.arch}
           </span>
@@ -694,7 +872,7 @@ export default function App() {
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <button
-            onClick={handleOpenWorkspaces}
+            onClick={() => void handleOpenWorkspaces()}
             className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
           >
             <FolderOpen className="h-3.5 w-3.5" /> Workspaces
@@ -718,7 +896,7 @@ export default function App() {
             <Download className="h-3.5 w-3.5" /> Export Patched ({overview.patch_count})
           </a>
           <button
-            onClick={() => setOverview(null)}
+            onClick={resetWorkspaceState}
             className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
           >
             Open New
@@ -728,9 +906,9 @@ export default function App() {
 
       {/* Section & Shannon Entropy Strip */}
       <div className="flex items-center gap-2 border-b border-zinc-800 bg-zinc-950 px-4 py-1.5 text-[11px]">
-        <span className="font-medium text-zinc-500">ENTROPY:</span>
+        <span className="shrink-0 font-medium text-zinc-500">ENTROPY:</span>
         <div className="flex flex-1 gap-1 overflow-x-auto">
-          {overview.sections.map((sec) => {
+          {overview.sections.map((sec, idx) => {
             const color =
               sec.entropy >= 7.2
                 ? 'bg-red-500/25 border-red-500/50 text-red-200'
@@ -739,12 +917,12 @@ export default function App() {
                   : 'bg-zinc-900 border-zinc-700 text-zinc-300';
             return (
               <button
-                key={sec.name}
+                key={`${sec.name}-${sec.vaddr}-${sec.offset}-${idx}`}
                 onClick={() => {
-                  loadHexAndDiff(overview.id, sec.offset);
+                  void loadHexAndDiff(overview.id, sec.offset);
                   setCenterTab('hex');
                 }}
-                className={`flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono hover:brightness-125 ${color}`}
+                className={`flex shrink-0 items-center gap-1.5 rounded border px-2 py-0.5 font-mono hover:brightness-125 ${color}`}
                 title={`Click to inspect ${sec.name} hex @ ${sec.vaddr_hex} (${sec.size}B) perms=${sec.permissions}`}
               >
                 <span>{sec.name}</span>
@@ -756,21 +934,24 @@ export default function App() {
       </div>
 
       {error && (
-        <div className="border-b border-red-500/40 bg-red-500/10 px-4 py-1.5 text-xs text-red-300">
-          {error}
+        <div className="flex items-center justify-between border-b border-red-500/40 bg-red-500/10 px-4 py-1.5 text-xs text-red-300">
+          <span>{error}</span>
+          <button onClick={() => setError(null)} className="ml-3 text-red-400 hover:text-red-200">
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
       {/* Main 3-Column Workbench */}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar */}
-        <aside className="flex w-64 flex-col border-r border-zinc-800 bg-zinc-900/50">
+        <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/50">
           <div className="grid grid-cols-5 border-b border-zinc-800 text-[10px] font-medium">
             {(['functions', 'sections', 'strings', 'patches', 'artifacts'] as const).map((tab) => (
               <button
                 key={tab}
                 onClick={() => setLeftTab(tab)}
-                className={`py-2 capitalize transition ${
+                className={`truncate px-1 py-2 capitalize transition ${
                   leftTab === tab
                     ? 'border-b-2 border-emerald-400 text-emerald-300'
                     : 'text-zinc-400 hover:text-zinc-200'
@@ -783,29 +964,35 @@ export default function App() {
 
           <div className="flex-1 overflow-y-auto p-2">
             {leftTab === 'functions' &&
-              functions.map((fn) => (
-                <button
-                  key={fn.addr}
-                  onClick={() => loadFunctionCFG(overview.id, fn.addr_hex)}
-                  className={`mb-1 flex w-full flex-col rounded-lg px-2.5 py-2 text-left transition ${
-                    selectedFn === fn.addr_hex
-                      ? 'bg-emerald-500/15 text-emerald-200 ring-1 ring-emerald-500/40'
-                      : 'hover:bg-zinc-800/70'
-                  }`}
-                >
-                  <span className="font-mono text-xs font-semibold">{fn.name}</span>
-                  <span className="font-mono text-[11px] text-zinc-400">
-                    {fn.addr_hex} · {fn.block_count} BBs · {fn.instruction_count} insns
-                  </span>
-                </button>
+              (functions.length === 0 ? (
+                <p className="p-3 text-xs text-zinc-500">
+                  No functions discovered. Check ROM/FW tab for embedded executables or inspect Hex.
+                </p>
+              ) : (
+                functions.map((fn) => (
+                  <button
+                    key={fn.addr}
+                    onClick={() => void loadFunctionCFG(overview.id, fn.addr_hex)}
+                    className={`mb-1 flex w-full flex-col rounded-lg px-2.5 py-2 text-left transition ${
+                      selectedFn === fn.addr_hex
+                        ? 'bg-emerald-500/15 text-emerald-200 ring-1 ring-emerald-500/40'
+                        : 'hover:bg-zinc-800/70'
+                    }`}
+                  >
+                    <span className="truncate font-mono text-xs font-semibold">{fn.name}</span>
+                    <span className="font-mono text-[11px] text-zinc-400">
+                      {fn.addr_hex} · {fn.block_count} BBs · {fn.instruction_count} insns
+                    </span>
+                  </button>
+                ))
               ))}
 
             {leftTab === 'sections' &&
-              overview.sections.map((s) => (
+              overview.sections.map((s, idx) => (
                 <button
-                  key={s.name}
+                  key={`${s.name}-${s.vaddr}-${s.offset}-${idx}`}
                   onClick={() => {
-                    loadHexAndDiff(overview.id, s.offset);
+                    void loadHexAndDiff(overview.id, s.offset);
                     setCenterTab('hex');
                   }}
                   className="mb-1.5 w-full rounded-lg border border-zinc-800 bg-zinc-950/60 p-2 text-left font-mono text-xs hover:border-zinc-600"
@@ -823,7 +1010,7 @@ export default function App() {
             {leftTab === 'strings' &&
               overview.strings.map((st, idx) => (
                 <div
-                  key={idx}
+                  key={`${st.offset}-${idx}`}
                   className="mb-1.5 rounded border border-zinc-800 bg-zinc-950/60 p-2 font-mono text-[11px]"
                 >
                   <div className="text-zinc-500">
@@ -847,7 +1034,7 @@ export default function App() {
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-fuchsia-300">{p.addr_hex}</span>
                       <button
-                        onClick={() => handleDeletePatch(p.id)}
+                        onClick={() => void handleDeletePatch(p.id)}
                         className="text-zinc-400 hover:text-red-400"
                         title="Revert patch"
                       >
@@ -858,9 +1045,13 @@ export default function App() {
                     <div className="mt-1 text-[10px] text-zinc-400">
                       {p.original_bytes_hex} → {p.patched_bytes_hex}
                     </div>
-                    {p.verified !== null && (
-                      <div className="mt-1 text-[10px] text-emerald-300">
-                        ✓ {p.verify_summary}
+                    {typeof p.verified === 'boolean' && (
+                      <div
+                        className={`mt-1 text-[10px] ${
+                          p.verified ? 'text-emerald-300' : 'text-red-300'
+                        }`}
+                      >
+                        {p.verified ? '✓' : '✗'} {p.verify_summary}
                       </div>
                     )}
                   </div>
@@ -887,11 +1078,15 @@ export default function App() {
                     <div>DEX: {artifacts.apk.dex_files.join(', ') || 'none'}</div>
                     <div className="mt-1.5 text-zinc-400">Native .so Libraries:</div>
                     {artifacts.apk.native_libs.map((lib) => (
-                      <div key={lib} className="mt-1 flex items-center justify-between gap-1 rounded bg-zinc-950 px-1.5 py-1">
+                      <div
+                        key={lib}
+                        className="mt-1 flex items-center justify-between gap-1 rounded bg-zinc-950 px-1.5 py-1"
+                      >
                         <span className="truncate text-[10px] text-zinc-200">{lib}</span>
                         <button
-                          onClick={() => handleExtractApkLib(lib)}
-                          className="shrink-0 rounded bg-emerald-500/25 px-1.5 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/40"
+                          onClick={() => void handleExtractApkLib(lib)}
+                          disabled={loading}
+                          className="shrink-0 rounded bg-emerald-500/25 px-1.5 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/40 disabled:opacity-40"
                         >
                           Extract
                         </button>
@@ -906,32 +1101,38 @@ export default function App() {
                   {!artifacts?.embedded_signatures.length ? (
                     <div className="text-zinc-500">No nested firmware/archive signatures detected.</div>
                   ) : (
-                    artifacts.embedded_signatures.map((sg, idx) => (
-                      <div
-                        key={idx}
-                        className="mb-1.5 flex items-center justify-between gap-1 rounded bg-zinc-900 px-1.5 py-1"
-                      >
-                        <button
-                          onClick={() => {
-                            loadHexAndDiff(overview.id, sg.offset);
-                            setCenterTab('hex');
-                          }}
-                          className="truncate text-left hover:underline"
+                    artifacts.embedded_signatures.map((sg, idx) => {
+                      const canCarve =
+                        sg.carvable ??
+                        (sg.signature.startsWith('ELF') || sg.signature.startsWith('PE '));
+                      return (
+                        <div
+                          key={`${sg.offset}-${idx}`}
+                          className="mb-1.5 flex items-center justify-between gap-1 rounded bg-zinc-900 px-1.5 py-1"
                         >
-                          <span className="text-zinc-400">{sg.offset_hex}</span>{' '}
-                          <span className="text-amber-200">{sg.signature}</span>
-                        </button>
-                        {(sg.signature.includes('ELF') || sg.signature.includes('PE')) && (
                           <button
-                            onClick={() => handleCarveEmbedded(sg.offset)}
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-fuchsia-500/25 px-1.5 py-0.5 text-[10px] text-fuchsia-200 hover:bg-fuchsia-500/40"
-                            title="Carve embedded binary and open in workbench"
+                            onClick={() => {
+                              void loadHexAndDiff(overview.id, sg.offset);
+                              setCenterTab('hex');
+                            }}
+                            className="truncate text-left hover:underline"
                           >
-                            <Scissors className="h-2.5 w-2.5" /> Carve
+                            <span className="text-zinc-400">{sg.offset_hex}</span>{' '}
+                            <span className="text-amber-200">{sg.signature}</span>
                           </button>
-                        )}
-                      </div>
-                    ))
+                          {canCarve && (
+                            <button
+                              onClick={() => void handleCarveEmbedded(sg.offset)}
+                              disabled={loading}
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded bg-fuchsia-500/25 px-1.5 py-0.5 text-[10px] text-fuchsia-200 hover:bg-fuchsia-500/40 disabled:opacity-40"
+                              title="Carve embedded binary and open in workbench"
+                            >
+                              <Scissors className="h-2.5 w-2.5" /> Carve
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -940,7 +1141,7 @@ export default function App() {
         </aside>
 
         {/* Center Canvas */}
-        <main className="flex flex-1 flex-col overflow-hidden">
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <div className="flex flex-wrap items-center gap-1.5 border-b border-zinc-800 bg-zinc-900/40 px-3 py-1.5">
             <button
               onClick={() => setCenterTab('cfg')}
@@ -974,7 +1175,7 @@ export default function App() {
             </button>
             <button
               onClick={() => {
-                loadHexAndDiff(overview.id, hexOffset);
+                void loadHexAndDiff(overview.id, hexOffset);
                 setCenterTab('hex');
               }}
               className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium ${
@@ -992,166 +1193,180 @@ export default function App() {
             </button>
           </div>
 
-          <div className="flex-1 overflow-hidden">
-            {centerTab === 'synced' && cfg ? (
-              <div className="grid h-full grid-cols-2 divide-x divide-zinc-800 overflow-hidden font-mono text-xs">
-                {/* Left Pane: Assembly + Hex */}
-                <div className="overflow-y-auto p-3">
-                  <div className="mb-2 text-[11px] font-semibold text-zinc-500">
-                    ASSEMBLY ({overview.arch})
+          <div className="min-h-0 flex-1 overflow-hidden">
+            {centerTab === 'synced' ? (
+              !cfg ? (
+                <div className="flex h-full items-center justify-center p-6 text-xs text-zinc-500">
+                  No function selected or no executable code disassembled for this binary.
+                </div>
+              ) : (
+                <div className="grid h-full grid-cols-2 divide-x divide-zinc-800 overflow-hidden font-mono text-xs">
+                  {/* Left Pane: Assembly + Hex */}
+                  <div className="overflow-auto p-3">
+                    <div className="mb-2 text-[11px] font-semibold text-zinc-500">
+                      ASSEMBLY ({overview.arch})
+                    </div>
+                    {cfg.blocks.map((bb) => (
+                      <div key={bb.id} className="mb-3">
+                        <div className="mb-0.5 text-[10px] text-zinc-500">; {bb.start_hex}</div>
+                        {bb.instructions.map((ins) => {
+                          const isActive = activeStepObj?.pc_hex === ins.addr_hex;
+                          const isSelected = patchAddr === ins.addr;
+                          const wasExec = executedAddrs.has(ins.addr_hex);
+                          return (
+                            <div
+                              key={ins.addr}
+                              onClick={() =>
+                                handleSelectInstruction(ins.addr, ins.mnemonic, ins.op_str)
+                              }
+                              className={`grid cursor-pointer grid-cols-[84px_96px_72px_1fr] items-center rounded px-1.5 py-0.5 hover:bg-zinc-800/80 ${
+                                isActive
+                                  ? 'bg-amber-500/25 text-amber-200'
+                                  : isSelected
+                                    ? 'bg-fuchsia-500/20 ring-1 ring-fuchsia-500/40'
+                                    : wasExec
+                                      ? 'bg-emerald-500/10'
+                                      : ''
+                              }`}
+                            >
+                              <span className="text-zinc-500">{ins.addr_hex}</span>
+                              <span className="truncate text-[11px] text-zinc-500">
+                                {ins.bytes_hex}
+                              </span>
+                              <span
+                                className={
+                                  ins.is_patched
+                                    ? 'font-bold text-fuchsia-300'
+                                    : 'font-semibold text-sky-300'
+                                }
+                              >
+                                {ins.mnemonic}
+                              </span>
+                              <span className="truncate text-zinc-200">{ins.op_str}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ))}
                   </div>
-                  {cfg.blocks.map((bb) => (
-                    <div key={bb.id} className="mb-3">
-                      <div className="mb-0.5 text-[10px] text-zinc-500">; {bb.start_hex}</div>
-                      {bb.instructions.map((ins) => {
-                        const isActive = activeStepObj?.pc_hex === ins.addr_hex;
-                        const isSelected = patchAddr === ins.addr;
-                        const wasExec = executedAddrs.has(ins.addr_hex);
-                        return (
-                          <div
-                            key={ins.addr}
-                            onClick={() =>
-                              handleSelectInstruction(ins.addr, ins.mnemonic, ins.op_str)
-                            }
-                            className={`grid cursor-pointer grid-cols-[84px_96px_72px_1fr] items-center rounded px-1.5 py-0.5 hover:bg-zinc-800/80 ${
-                              isActive
+
+                  {/* Right Pane: Deterministic C-like Pseudocode */}
+                  <div className="overflow-auto bg-zinc-950/60 p-3">
+                    <div className="mb-2 text-[11px] font-semibold text-emerald-400">
+                      DETERMINISTIC LIFTER PSEUDOCODE ({cfg.function.name})
+                    </div>
+                    {pseudoLines.map((line, idx) => {
+                      const isActive = !line.is_label && activeStepObj?.pc_hex === line.addr_hex;
+                      const isSelected = !line.is_label && patchAddr === line.addr;
+                      return (
+                        <div
+                          key={idx}
+                          onClick={() => {
+                            if (line.is_label) return;
+                            const ins = cfg.blocks
+                              .flatMap((b) => b.instructions)
+                              .find((i) => i.addr === line.addr);
+                            if (ins) handleSelectInstruction(ins.addr, ins.mnemonic, ins.op_str);
+                          }}
+                          className={`cursor-pointer rounded px-2 py-0.5 whitespace-pre ${
+                            line.is_label
+                              ? 'mt-2 font-semibold text-amber-300'
+                              : isActive
                                 ? 'bg-amber-500/25 text-amber-200'
                                 : isSelected
-                                  ? 'bg-fuchsia-500/20 ring-1 ring-fuchsia-500/40'
-                                  : wasExec
-                                    ? 'bg-emerald-500/10'
-                                    : ''
-                            }`}
-                          >
-                            <span className="text-zinc-500">{ins.addr_hex}</span>
-                            <span className="truncate text-[11px] text-zinc-500">
-                              {ins.bytes_hex}
-                            </span>
+                                  ? 'bg-fuchsia-500/20 text-fuchsia-200'
+                                  : 'text-zinc-200 hover:bg-zinc-800/60'
+                          }`}
+                        >
+                          {line.code}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )
+            ) : centerTab === 'hex' ? (
+              !hexDump ? (
+                <div className="flex h-full items-center justify-center p-6 text-xs text-zinc-500">
+                  Loading hex view...
+                </div>
+              ) : (
+                <div className="grid h-full grid-cols-[1fr_260px] divide-x divide-zinc-800 overflow-hidden font-mono text-xs">
+                  <div className="overflow-auto p-4">
+                    <div className="mb-3 flex items-center justify-between text-[11px] text-zinc-400">
+                      <span>
+                        HEX VIEW @ 0x{hexDump.offset.toString(16)} (Total {hexDump.total_size} bytes)
+                      </span>
+                      <div className="flex gap-2">
+                        <button
+                          onClick={() =>
+                            void loadHexAndDiff(overview.id, Math.max(0, hexOffset - 512))
+                          }
+                          className="rounded border border-zinc-700 px-2 py-0.5 hover:bg-zinc-800"
+                        >
+                          Prev 512B
+                        </button>
+                        <button
+                          onClick={() =>
+                            void loadHexAndDiff(
+                              overview.id,
+                              Math.min(Math.max(0, hexDump.total_size - 16), hexOffset + 512)
+                            )
+                          }
+                          className="rounded border border-zinc-700 px-2 py-0.5 hover:bg-zinc-800"
+                        >
+                          Next 512B
+                        </button>
+                      </div>
+                    </div>
+                    {hexDump.rows.map((row) => (
+                      <div
+                        key={row.offset}
+                        className="grid min-w-[620px] grid-cols-[96px_380px_140px] gap-3 whitespace-nowrap py-0.5 hover:bg-zinc-900"
+                      >
+                        <span className="text-zinc-500">{row.offset_hex}</span>
+                        <div className="flex gap-1.5">
+                          {row.bytes.map((b, i) => (
                             <span
+                              key={i}
                               className={
-                                ins.is_patched
-                                  ? 'font-bold text-fuchsia-300'
-                                  : 'font-semibold text-sky-300'
+                                row.changed_cols.includes(i)
+                                  ? 'rounded bg-fuchsia-500/30 px-0.5 font-bold text-fuchsia-200'
+                                  : 'text-zinc-300'
                               }
                             >
-                              {ins.mnemonic}
+                              {b}
                             </span>
-                            <span className="truncate text-zinc-200">{ins.op_str}</span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ))}
-                </div>
-
-                {/* Right Pane: Deterministic C-like Pseudocode */}
-                <div className="overflow-y-auto bg-zinc-950/60 p-3">
-                  <div className="mb-2 text-[11px] font-semibold text-emerald-400">
-                    DETERMINISTIC LIFTER PSEUDOCODE ({cfg.function.name})
-                  </div>
-                  {pseudoLines.map((line, idx) => {
-                    const isActive = !line.is_label && activeStepObj?.pc_hex === line.addr_hex;
-                    const isSelected = !line.is_label && patchAddr === line.addr;
-                    return (
-                      <div
-                        key={idx}
-                        onClick={() => {
-                          if (line.is_label) return;
-                          const ins = cfg.blocks
-                            .flatMap((b) => b.instructions)
-                            .find((i) => i.addr === line.addr);
-                          if (ins) handleSelectInstruction(ins.addr, ins.mnemonic, ins.op_str);
-                        }}
-                        className={`cursor-pointer rounded px-2 py-0.5 whitespace-pre ${
-                          line.is_label
-                            ? 'mt-2 font-semibold text-amber-300'
-                            : isActive
-                              ? 'bg-amber-500/25 text-amber-200'
-                              : isSelected
-                                ? 'bg-fuchsia-500/20 text-fuchsia-200'
-                                : 'text-zinc-200 hover:bg-zinc-800/60'
-                        }`}
-                      >
-                        {line.code}
+                          ))}
+                        </div>
+                        <span className="text-emerald-300/80">{row.ascii}</span>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : centerTab === 'hex' && hexDump ? (
-              <div className="grid h-full grid-cols-[1fr_280px] divide-x divide-zinc-800 overflow-hidden font-mono text-xs">
-                <div className="overflow-y-auto p-4">
-                  <div className="mb-3 flex items-center justify-between text-[11px] text-zinc-400">
-                    <span>
-                      HEX VIEW @ 0x{hexDump.offset.toString(16)} (Total {hexDump.total_size} bytes)
-                    </span>
-                    <div className="flex gap-2">
-                      <button
-                        onClick={() => loadHexAndDiff(overview.id, Math.max(0, hexOffset - 512))}
-                        className="rounded border border-zinc-700 px-2 py-0.5 hover:bg-zinc-800"
-                      >
-                        Prev 512B
-                      </button>
-                      <button
-                        onClick={() =>
-                          loadHexAndDiff(
-                            overview.id,
-                            Math.min(Math.max(0, hexDump.total_size - 16), hexOffset + 512)
-                          )
-                        }
-                        className="rounded border border-zinc-700 px-2 py-0.5 hover:bg-zinc-800"
-                      >
-                        Next 512B
-                      </button>
-                    </div>
+                    ))}
                   </div>
-                  {hexDump.rows.map((row) => (
-                    <div
-                      key={row.offset}
-                      className="grid grid-cols-[96px_1fr_140px] gap-3 py-0.5 hover:bg-zinc-900"
-                    >
-                      <span className="text-zinc-500">{row.offset_hex}</span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {row.bytes.map((b, i) => (
-                          <span
-                            key={i}
-                            className={
-                              row.changed_cols.includes(i)
-                                ? 'rounded bg-fuchsia-500/30 px-0.5 font-bold text-fuchsia-200'
-                                : 'text-zinc-300'
-                            }
-                          >
-                            {b}
+
+                  <div className="overflow-y-auto bg-zinc-900/40 p-3">
+                    <div className="mb-2 text-[11px] font-semibold text-fuchsia-300">
+                      ORIGINAL vs PATCHED DIFF ({diffData?.changed_byte_count ?? 0} bytes)
+                    </div>
+                    {!diffData || diffData.diffs.length === 0 ? (
+                      <div className="text-zinc-500">Binary matches original bytes 100%.</div>
+                    ) : (
+                      diffData.diffs.map((d, idx) => (
+                        <div
+                          key={idx}
+                          className="mb-1 flex justify-between rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px]"
+                        >
+                          <span className="text-zinc-500">{d.offset_hex}</span>
+                          <span>
+                            <span className="text-red-300">{d.original}</span> →{' '}
+                            <span className="text-emerald-300">{d.patched}</span>
                           </span>
-                        ))}
-                      </div>
-                      <span className="text-emerald-300/80">{row.ascii}</span>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="overflow-y-auto bg-zinc-900/40 p-3">
-                  <div className="mb-2 text-[11px] font-semibold text-fuchsia-300">
-                    ORIGINAL vs PATCHED DIFF ({diffData?.changed_byte_count ?? 0} bytes)
+                        </div>
+                      ))
+                    )}
                   </div>
-                  {!diffData || diffData.diffs.length === 0 ? (
-                    <div className="text-zinc-500">Binary matches original bytes 100%.</div>
-                  ) : (
-                    diffData.diffs.map((d, idx) => (
-                      <div
-                        key={idx}
-                        className="mb-1 flex justify-between rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px]"
-                      >
-                        <span className="text-zinc-500">{d.offset_hex}</span>
-                        <span>
-                          <span className="text-red-300">{d.original}</span> →{' '}
-                          <span className="text-emerald-300">{d.patched}</span>
-                        </span>
-                      </div>
-                    ))
-                  )}
                 </div>
-              </div>
+              )
             ) : (
               <GraphCanvas
                 mode={centerTab === 'callgraph' ? 'callgraph' : 'cfg'}
@@ -1159,10 +1374,7 @@ export default function App() {
                 callGraph={callGraph}
                 executedAddrs={executedAddrs}
                 activePcHex={activeStepObj?.pc_hex ?? null}
-                onSelectFunction={(addrHex) => {
-                  loadFunctionCFG(overview.id, addrHex);
-                  setCenterTab('cfg');
-                }}
+                onSelectFunction={handleSelectGraphFunction}
                 onSelectInstruction={handleSelectInstruction}
               />
             )}
@@ -1170,7 +1382,7 @@ export default function App() {
         </main>
 
         {/* Right Sidebar: Keystone Live Patcher & Xrefs */}
-        <aside className="flex w-80 flex-col border-l border-zinc-800 bg-zinc-900/50 p-3 overflow-y-auto">
+        <aside className="flex w-80 shrink-0 flex-col overflow-y-auto border-l border-zinc-800 bg-zinc-900/50 p-3">
           <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-zinc-200">
             <Wrench className="h-4 w-4 text-fuchsia-400" />
             Keystone Live Patcher
@@ -1201,10 +1413,7 @@ export default function App() {
                   placeholder="nop"
                 />
                 <div className="mt-1.5 flex flex-wrap gap-1">
-                  {(overview.arch === 'arm64'
-                    ? ['nop', 'mov x0, #1', 'ret']
-                    : ['nop', 'mov eax, 1', 'xor eax, eax', 'ret']
-                  ).map((preset) => (
+                  {patchPresets.map((preset) => (
                     <button
                       key={preset}
                       onClick={() => handlePreviewPatch(preset)}
@@ -1242,11 +1451,11 @@ export default function App() {
               )}
 
               <button
-                onClick={handleApplyPatch}
-                disabled={!patchPreview?.valid}
+                onClick={() => void handleApplyPatch()}
+                disabled={!patchPreview?.valid || !patchAsm.trim() || applyingPatch}
                 className="w-full rounded-lg bg-fuchsia-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-fuchsia-400 disabled:opacity-40"
               >
-                Apply Patch &amp; Verify in Unicorn
+                {applyingPatch ? 'Applying & Verifying...' : 'Apply Patch & Verify in Unicorn'}
               </button>
             </div>
           )}
@@ -1257,12 +1466,10 @@ export default function App() {
               <div className="mb-2 font-semibold text-zinc-300">Function Xrefs</div>
               <div className="space-y-1.5 font-mono text-[11px]">
                 <div className="text-zinc-400">
-                  Callers:{' '}
-                  {cfg.function.callers.length ? cfg.function.callers.join(', ') : 'none'}
+                  Callers: {cfg.function.callers.length ? cfg.function.callers.join(', ') : 'none'}
                 </div>
                 <div className="text-zinc-400">
-                  Callees:{' '}
-                  {cfg.function.callees.length ? cfg.function.callees.join(', ') : 'none'}
+                  Callees: {cfg.function.callees.length ? cfg.function.callees.join(', ') : 'none'}
                 </div>
               </div>
             </div>
@@ -1271,29 +1478,34 @@ export default function App() {
       </div>
 
       {/* Bottom Dock: Unicorn Micro-Emulator & Time-Travel Scrubber */}
-      <section className="flex h-56 flex-col border-t border-zinc-800 bg-zinc-900/80">
+      <section className="flex min-h-56 max-h-72 shrink-0 flex-col border-t border-zinc-800 bg-zinc-900/80">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-2">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
               <History className="h-4 w-4" /> Unicorn 2 Micro-Emulator &amp; Time-Travel
             </span>
             <label className="flex items-center gap-1 font-mono text-xs text-zinc-400">
               {primaryArgNames[0]}=
               <input
-                value={arg1Input}
+                value={bufInput ? 'ptr(buf)' : arg1Input}
+                disabled={Boolean(bufInput)}
                 onChange={(e) => setArg1Input(e.target.value)}
-                className="w-20 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-zinc-100"
+                className="w-20 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-zinc-100 disabled:opacity-50"
               />
             </label>
             <label className="flex items-center gap-1 font-mono text-xs text-zinc-400">
               {primaryArgNames[1]}=
               <input
-                value={arg2Input}
+                value={bufInput ? String(new TextEncoder().encode(bufInput).length) : arg2Input}
+                disabled={Boolean(bufInput)}
                 onChange={(e) => setArg2Input(e.target.value)}
-                className="w-16 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-zinc-100"
+                className="w-16 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-zinc-100 disabled:opacity-50"
               />
             </label>
-            <label className="flex items-center gap-1 font-mono text-xs text-zinc-400" title="Optional UTF-8 buffer pointer passed in primary arg">
+            <label
+              className="flex items-center gap-1 font-mono text-xs text-zinc-400"
+              title="Optional UTF-8 buffer pointer passed in primary arg (auto-sets length in second arg)"
+            >
               buf=
               <input
                 value={bufInput}
@@ -1303,17 +1515,20 @@ export default function App() {
               />
             </label>
             <button
-              onClick={handleRunEmulate}
-              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-emerald-400"
+              onClick={() => void handleRunEmulate()}
+              disabled={!cfg || emulating || solving}
+              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
             >
-              <Play className="h-3.5 w-3.5" /> Emulate {cfg?.function.name}
+              <Play className="h-3.5 w-3.5" />{' '}
+              {emulating ? 'Running...' : cfg ? `Emulate ${cfg.function.name}` : 'Emulate'}
             </button>
             <button
-              onClick={handleAutoSolve}
-              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+              onClick={() => void handleAutoSolve()}
+              disabled={!cfg || emulating || solving}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
               title="Deterministically extract constants & solve input in Unicorn 2"
             >
-              <Sparkles className="h-3.5 w-3.5" /> Auto-Solve Input
+              <Sparkles className="h-3.5 w-3.5" /> {solving ? 'Solving...' : 'Auto-Solve Input'}
             </button>
             {solveBanner && (
               <span className="rounded bg-amber-500/20 px-2 py-0.5 font-mono text-[11px] text-amber-200">
@@ -1324,46 +1539,64 @@ export default function App() {
 
           {emulation && (
             <div className="flex items-center gap-2 font-mono text-xs">
-              <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
+              <span
+                className={`rounded px-2 py-0.5 ${
+                  emulation.exit_reason === 'error' || emulation.exit_reason === 'timeout'
+                    ? 'bg-red-500/20 text-red-300'
+                    : emulation.exit_reason === 'interrupt' ||
+                        emulation.exit_reason === 'max_instructions'
+                      ? 'bg-amber-500/20 text-amber-300'
+                      : 'bg-emerald-500/15 text-emerald-300'
+                }`}
+              >
                 {emulation.exit_reason} · {emulation.steps_executed} steps
               </span>
               <button
+                disabled={traceLen === 0}
                 onClick={() => {
-                  if (traceStep >= emulation.trace.length - 1) setTraceStep(0);
+                  if (traceLen === 0) return;
+                  if (traceStep >= traceLen - 1) setTraceStep(0);
                   setIsPlaying((p) => !p);
                 }}
-                className="rounded border border-zinc-700 p-1 text-amber-300 hover:bg-zinc-800"
+                className="rounded border border-zinc-700 p-1 text-amber-300 hover:bg-zinc-800 disabled:opacity-40"
                 title={isPlaying ? 'Pause' : 'Play Time-Travel Trace'}
               >
                 {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
               </button>
               <button
-                onClick={() => setTraceStep((s) => Math.max(0, s - 1))}
-                className="rounded border border-zinc-700 p-1 hover:bg-zinc-800"
+                disabled={traceLen === 0}
+                onClick={() => {
+                  setIsPlaying(false);
+                  setTraceStep((s) => Math.max(0, s - 1));
+                }}
+                className="rounded border border-zinc-700 p-1 hover:bg-zinc-800 disabled:opacity-40"
               >
                 <StepBack className="h-3.5 w-3.5" />
               </button>
               <input
                 type="range"
+                disabled={traceLen === 0}
                 min={0}
-                max={Math.max(0, emulation.trace.length - 1)}
-                value={traceStep}
+                max={Math.max(0, traceLen - 1)}
+                value={traceLen === 0 ? 0 : Math.min(traceStep, traceLen - 1)}
                 onChange={(e) => {
                   setIsPlaying(false);
                   setTraceStep(Number(e.target.value));
                 }}
-                className="w-40 accent-amber-400"
+                className="w-36 accent-amber-400 disabled:opacity-40"
               />
               <button
-                onClick={() =>
-                  setTraceStep((s) => Math.min(emulation.trace.length - 1, s + 1))
-                }
-                className="rounded border border-zinc-700 p-1 hover:bg-zinc-800"
+                disabled={traceLen === 0}
+                onClick={() => {
+                  setIsPlaying(false);
+                  setTraceStep((s) => Math.min(Math.max(0, traceLen - 1), s + 1));
+                }}
+                className="rounded border border-zinc-700 p-1 hover:bg-zinc-800 disabled:opacity-40"
               >
                 <StepForward className="h-3.5 w-3.5" />
               </button>
               <span className="w-16 text-right text-amber-300">
-                {traceStep + 1}/{emulation.trace.length}
+                {traceLen === 0 ? '0/0' : `${Math.min(traceStep, traceLen - 1) + 1}/${traceLen}`}
               </span>
             </div>
           )}
@@ -1376,9 +1609,15 @@ export default function App() {
             </div>
           ) : (
             <>
-              <div>
+              <div className="min-w-0">
+                {emulation.error && (
+                  <div className="mb-2 rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] text-red-300">
+                    {emulation.error}
+                  </div>
+                )}
                 <div className="mb-1.5 text-[11px] font-semibold text-zinc-400">
-                  CPU REGISTERS @ STEP {traceStep + 1}{' '}
+                  CPU REGISTERS{' '}
+                  {traceLen > 0 ? `@ STEP ${Math.min(traceStep, traceLen - 1) + 1}` : '(NO STEPS)'}{' '}
                   {activeStepObj && (
                     <span className="text-amber-300">
                       ({activeStepObj.pc_hex}: {activeStepObj.mnemonic} {activeStepObj.op_str})
@@ -1389,7 +1628,7 @@ export default function App() {
                   {Object.entries(stepRegs).map(([k, v]) => (
                     <div
                       key={k}
-                      className={`rounded border px-2 py-1 ${
+                      className={`min-w-0 truncate rounded border px-2 py-1 ${
                         changedRegs.has(k)
                           ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
                           : 'border-zinc-800 bg-zinc-950/70 text-zinc-300'
@@ -1402,7 +1641,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div>
+              <div className="min-w-0">
                 <div className="mb-1.5 text-[11px] font-semibold text-zinc-400">
                   STEP MEMORY WRITES &amp; BUFFER SNAPSHOTS
                 </div>
@@ -1410,7 +1649,7 @@ export default function App() {
                   {emulation.buffer_snapshots && Object.keys(emulation.buffer_snapshots).length > 0 && (
                     <div className="rounded border border-emerald-500/30 bg-emerald-500/10 p-1.5 text-emerald-200">
                       {Object.entries(emulation.buffer_snapshots).map(([reg, snap]) => (
-                        <div key={reg}>
+                        <div key={reg} className="break-all">
                           PTR[{reg.toUpperCase()} @ {snap.addr_hex}] = &quot;{snap.ascii}&quot; ({snap.hex})
                         </div>
                       ))}

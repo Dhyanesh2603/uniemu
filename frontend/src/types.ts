@@ -4,6 +4,7 @@ export interface SectionInfo {
   vaddr_hex: string;
   offset: number;
   size: number;
+  virtual_size?: number;
   permissions: string;
   entropy: number;
   is_executable: boolean;
@@ -138,7 +139,7 @@ export interface TraceStep {
 export interface EmulateResponse {
   binary_id: string;
   start_hex: string;
-  exit_reason: 'returned' | 'end_addr' | 'max_instructions' | 'error';
+  exit_reason: 'returned' | 'end_addr' | 'max_instructions' | 'timeout' | 'interrupt' | 'error';
   error?: string | null;
   steps_executed: number;
   initial_registers: Record<string, string>;
@@ -214,6 +215,7 @@ export interface ArtifactsResponse {
     offset_hex: string;
     signature: string;
     magic_hex: string;
+    carvable?: boolean;
   }[];
   apk: {
     kind: string;
