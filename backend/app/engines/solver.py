@@ -1,19 +1,16 @@
-"""Deterministic Branch / Input Auto-Solver (Static Constant Extraction + Unicorn 2 Verification).
-
-Zero AI: extracts comparison immediates from Capstone disassembly (e.g. `cmp rdi, 0x2a`,
-`cmp rcx, 0x7a69`, `cmp x0, #99`), generates candidate test vectors, and runs each candidate
-through Unicorn Engine 2 in milliseconds until the desired return value is proven.
-"""
+"""Deterministic Branch / Input Auto-Solver (Static Constant Extraction + Unicorn 2 Verification)."""
 
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
 from app.engines.emulator import emulate_function
 from app.models.schemas import BasicBlockItem, EmulateRequest, EmulateResponse
 
 IMM_RE = re.compile(r"#?(0x[0-9a-fA-F]+|\b\d+\b)")
+MAX_SOLVER_WALL_SECONDS = 5.0
 
 
 def extract_candidate_inputs(blocks: list[BasicBlockItem]) -> list[int]:
@@ -47,7 +44,7 @@ def solve_function_input(
     arch: str,
     endian: str,
     fmt: str,
-    mapped_sections: list[tuple[int, bytes]],
+    mapped_sections: list[tuple[int, bytes, int]] | list[tuple[int, bytes]],
     start_addr: int,
     blocks: list[BasicBlockItem],
     target_return: int | None = None,
@@ -58,6 +55,8 @@ def solve_function_input(
         in_reg = input_register.lower()
     elif arch == "arm64":
         in_reg = "x0"
+    elif arch == "x86":
+        in_reg = "ecx" if fmt == "PE" else "edi"
     elif fmt == "PE":
         in_reg = "rcx"
     else:
@@ -69,13 +68,16 @@ def solve_function_input(
     attempts: list[dict[str, Any]] = []
     winning_emu: EmulateResponse | None = None
     winning_input: int | None = None
+    deadline = time.monotonic() + MAX_SOLVER_WALL_SECONDS
 
     for val in candidates:
+        if time.monotonic() > deadline:
+            break
         req = EmulateRequest(
             start_addr=start_addr,
             registers={in_reg: val},
             max_instructions=5000,
-            timeout_ms=1000,
+            timeout_ms=500,
             use_patched=True,
         )
         emu = emulate_function(

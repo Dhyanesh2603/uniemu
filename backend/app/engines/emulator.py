@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import struct
+import time
 from unicorn import (
     UC_ARCH_ARM,
     UC_ARCH_ARM64,
     UC_ARCH_MIPS,
     UC_ARCH_X86,
     UC_HOOK_CODE,
+    UC_HOOK_INTR,
     UC_HOOK_MEM_WRITE,
     UC_MODE_32,
     UC_MODE_64,
@@ -63,55 +65,29 @@ from unicorn.x86_const import (
 from app.engines.disasm import get_capstone
 from app.models.schemas import EmulateRequest, EmulateResponse, MemoryWriteEvent, TraceStep
 
-STACK_BASE = 0x7FFF0000
+MAX_TOTAL_MAPPED_BYTES = 64 * 1024 * 1024  # 64 MB sandbox memory cap
 STACK_SIZE = 0x10000  # 64 KB synthetic stack
-HEAP_INPUT_BASE = 0x60000000
-RETURN_SENTINEL = 0xDEAD0000
 
 X64_REGS = {
-    "rax": UC_X86_REG_RAX,
-    "rbx": UC_X86_REG_RBX,
-    "rcx": UC_X86_REG_RCX,
-    "rdx": UC_X86_REG_RDX,
-    "rsi": UC_X86_REG_RSI,
-    "rdi": UC_X86_REG_RDI,
-    "rbp": UC_X86_REG_RBP,
-    "rsp": UC_X86_REG_RSP,
-    "r8": UC_X86_REG_R8,
-    "r9": UC_X86_REG_R9,
-    "r10": UC_X86_REG_R10,
-    "r11": UC_X86_REG_R11,
-    "rip": UC_X86_REG_RIP,
-    "eflags": UC_X86_REG_EFLAGS,
+    "rax": UC_X86_REG_RAX, "rbx": UC_X86_REG_RBX, "rcx": UC_X86_REG_RCX,
+    "rdx": UC_X86_REG_RDX, "rsi": UC_X86_REG_RSI, "rdi": UC_X86_REG_RDI,
+    "rbp": UC_X86_REG_RBP, "rsp": UC_X86_REG_RSP, "r8": UC_X86_REG_R8,
+    "r9": UC_X86_REG_R9, "r10": UC_X86_REG_R10, "r11": UC_X86_REG_R11,
+    "rip": UC_X86_REG_RIP, "eflags": UC_X86_REG_EFLAGS,
 }
 
 X86_REGS = {
-    "eax": UC_X86_REG_EAX,
-    "ebx": UC_X86_REG_EBX,
-    "ecx": UC_X86_REG_ECX,
-    "edx": UC_X86_REG_EDX,
-    "esi": UC_X86_REG_ESI,
-    "edi": UC_X86_REG_EDI,
-    "ebp": UC_X86_REG_EBP,
-    "esp": UC_X86_REG_ESP,
-    "eip": UC_X86_REG_EIP,
+    "eax": UC_X86_REG_EAX, "ebx": UC_X86_REG_EBX, "ecx": UC_X86_REG_ECX,
+    "edx": UC_X86_REG_EDX, "esi": UC_X86_REG_ESI, "edi": UC_X86_REG_EDI,
+    "ebp": UC_X86_REG_EBP, "esp": UC_X86_REG_ESP, "eip": UC_X86_REG_EIP,
     "eflags": UC_X86_REG_EFLAGS,
 }
 
-
 ARM64_REGS = {
-    "x0": UC_ARM64_REG_X0,
-    "x1": UC_ARM64_REG_X1,
-    "x2": UC_ARM64_REG_X2,
-    "x3": UC_ARM64_REG_X3,
-    "x4": UC_ARM64_REG_X4,
-    "x5": UC_ARM64_REG_X5,
-    "x6": UC_ARM64_REG_X6,
-    "x7": UC_ARM64_REG_X7,
-    "x8": UC_ARM64_REG_X8,
-    "sp": UC_ARM64_REG_SP,
-    "lr": UC_ARM64_REG_LR,
-    "pc": UC_ARM64_REG_PC,
+    "x0": UC_ARM64_REG_X0, "x1": UC_ARM64_REG_X1, "x2": UC_ARM64_REG_X2,
+    "x3": UC_ARM64_REG_X3, "x4": UC_ARM64_REG_X4, "x5": UC_ARM64_REG_X5,
+    "x6": UC_ARM64_REG_X6, "x7": UC_ARM64_REG_X7, "x8": UC_ARM64_REG_X8,
+    "sp": UC_ARM64_REG_SP, "lr": UC_ARM64_REG_LR, "pc": UC_ARM64_REG_PC,
 }
 
 
@@ -121,6 +97,34 @@ def _align_down(addr: int, page: int = 0x1000) -> int:
 
 def _align_up(size: int, page: int = 0x1000) -> int:
     return (size + page - 1) & ~(page - 1)
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not ranges:
+        return []
+    ordered = sorted(ranges)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if start <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _find_free_region(occupied: list[tuple[int, int]], preferred: int, size: int) -> int:
+    """Return a page-aligned region of `size` bytes that does not overlap `occupied`."""
+    candidates = [preferred, 0x68000000, 0x58000000, 0x48000000, 0x38000000, 0x28000000, 0x18000000]
+    for base in candidates:
+        end = base + size
+        if all(end <= s or base >= e for s, e in occupied):
+            occupied.append((base, end))
+            return base
+    highest = max((e for _, e in occupied), default=preferred)
+    base = _align_up(highest + 0x10000)
+    occupied.append((base, base + size))
+    return base
 
 
 def _create_uc(arch: str, endian: str = "little") -> tuple[Uc, dict[str, int]]:
@@ -138,76 +142,132 @@ def _create_uc(arch: str, endian: str = "little") -> tuple[Uc, dict[str, int]]:
     return Uc(UC_ARCH_X86, UC_MODE_64), X64_REGS
 
 
+def _error_response(binary_id: str, start_addr: int, message: str) -> EmulateResponse:
+    return EmulateResponse(
+        binary_id=binary_id,
+        start_hex=hex(start_addr),
+        exit_reason="error",
+        error=message,
+        steps_executed=0,
+        initial_registers={},
+        final_registers={},
+        executed_addresses=[],
+        buffer_snapshots={},
+        trace=[],
+    )
+
+
 def emulate_function(
     binary_id: str,
     arch: str,
     endian: str,
-    mapped_sections: list[tuple[int, bytes]],
+    mapped_sections: list[tuple[int, bytes, int]] | list[tuple[int, bytes]],
     req: EmulateRequest,
 ) -> EmulateResponse:
     """Safely micro-emulate a function in Unicorn 2 and record a delta time-travel trace."""
-    mu, reg_map = _create_uc(arch, endian)
-    md = get_capstone(arch, endian)
+    if arch not in ("x86_64", "x86", "arm64"):
+        return _error_response(
+            binary_id,
+            req.start_addr,
+            f"Micro-emulation for architecture '{arch}' is not yet supported in V1 (supported: x86_64, x86, arm64).",
+        )
 
-    # 1. Map all binary sections (merging overlapping pages cleanly)
-    mapped_pages: set[int] = set()
-    for vaddr, data in mapped_sections:
-        if vaddr == 0 or not data:
-            continue
-        start_page = _align_down(vaddr)
-        end_page = _align_up(vaddr + len(data))
-        for page in range(start_page, end_page, 0x1000):
-            if page not in mapped_pages:
-                mu.mem_map(page, 0x1000, UC_PROT_ALL)
-                mapped_pages.add(page)
-        mu.mem_write(vaddr, data)
+    try:
+        mu, reg_map = _create_uc(arch, endian)
+        md = get_capstone(arch, endian)
 
-    # 2. Map synthetic stack + sentinel return page
-    mu.mem_map(STACK_BASE, STACK_SIZE, UC_PROT_ALL)
-    mu.mem_map(RETURN_SENTINEL, 0x1000, UC_PROT_ALL)
-    mu.mem_write(RETURN_SENTINEL, b"\x90" * 16)
+        # Normalize section tuples to (vaddr, data, virtual_size)
+        norm_sections: list[tuple[int, bytes, int]] = []
+        raw_ranges: list[tuple[int, int]] = []
+        for item in mapped_sections:
+            if len(item) == 3:
+                vaddr, data, vsize = item  # type: ignore[misc]
+            else:
+                vaddr, data = item  # type: ignore[misc]
+                vsize = len(data)
+            eff_size = max(len(data), vsize)
+            if vaddr <= 0 or eff_size <= 0:
+                continue
+            norm_sections.append((vaddr, data, eff_size))
+            raw_ranges.append((_align_down(vaddr), _align_up(vaddr + eff_size)))
 
-    # 3. Initialize stack pointer and push sentinel return address
-    if arch == "x86_64":
-        sp = STACK_BASE + STACK_SIZE - 0x100
-        mu.mem_write(sp, struct.pack("<Q", RETURN_SENTINEL))
-        mu.reg_write(UC_X86_REG_RSP, sp)
-        mu.reg_write(UC_X86_REG_RBP, sp + 0x40)
-    elif arch == "x86":
-        sp = STACK_BASE + STACK_SIZE - 0x100
-        mu.mem_write(sp, struct.pack("<I", RETURN_SENTINEL))
-        mu.reg_write(UC_X86_REG_ESP, sp)
-        mu.reg_write(UC_X86_REG_EBP, sp + 0x40)
-    elif arch == "arm64":
-        sp = STACK_BASE + STACK_SIZE - 0x100
-        mu.reg_write(UC_ARM64_REG_SP, sp)
-        mu.reg_write(UC_ARM64_REG_LR, RETURN_SENTINEL)
+        merged_ranges = _merge_ranges(raw_ranges)
+        total_mapped = sum(e - s for s, e in merged_ranges)
+        if total_mapped > MAX_TOTAL_MAPPED_BYTES:
+            return _error_response(
+                binary_id,
+                req.start_addr,
+                f"Binary virtual footprint ({total_mapped // (1024 * 1024)} MB) exceeds 64 MB sandbox limit.",
+            )
 
-    # Apply caller-provided register values (e.g. rdi=42)
-    for name, val in req.registers.items():
-        reg_const = reg_map.get(name.lower())
-        if reg_const is not None:
-            mu.reg_write(reg_const, int(val))
+        occupied: list[tuple[int, int]] = []
+        for start, end in merged_ranges:
+            mu.mem_map(start, end - start, UC_PROT_ALL)
+            occupied.append((start, end))
 
-    # Map caller-provided memory buffer inputs (e.g. pass a string/hex pointer in rdi/x0)
-    mapped_input_buffers: list[tuple[str, int, int]] = []
-    if req.memory_inputs:
-        mu.mem_map(HEAP_INPUT_BASE, 0x10000, UC_PROT_ALL)
-        cursor = HEAP_INPUT_BASE
-        for spec in req.memory_inputs[:16]:
-            payload = b""
-            if spec.hex_bytes:
-                payload = bytes.fromhex(spec.hex_bytes.replace(" ", ""))
-            elif spec.utf8 is not None:
-                payload = spec.utf8.encode("utf-8") + b"\x00"
-            if not payload:
-                payload = b"\x00" * 16
-            mu.mem_write(cursor, payload)
-            reg_const = reg_map.get(spec.register.lower())
+        for vaddr, data, _ in norm_sections:
+            if data:
+                mu.mem_write(vaddr, data)
+
+        # Dynamically place non-overlapping stack & return sentinel regions
+        stack_base = _find_free_region(occupied, 0x7FFF0000, STACK_SIZE)
+        sentinel_addr = _find_free_region(occupied, 0xDEAD0000, 0x1000)
+
+        mu.mem_map(stack_base, STACK_SIZE, UC_PROT_ALL)
+        mu.mem_map(sentinel_addr, 0x1000, UC_PROT_ALL)
+        mu.mem_write(sentinel_addr, b"\x1f\x20\x03\xd5" * 4 if arch == "arm64" else b"\x90" * 16)
+
+        if arch == "x86_64":
+            sp = stack_base + STACK_SIZE - 0x100
+            mu.mem_write(sp, struct.pack("<Q", sentinel_addr))
+            mu.reg_write(UC_X86_REG_RSP, sp)
+            mu.reg_write(UC_X86_REG_RBP, sp + 0x40)
+        elif arch == "x86":
+            sp = stack_base + STACK_SIZE - 0x100
+            mu.mem_write(sp, struct.pack("<I", sentinel_addr))
+            mu.reg_write(UC_X86_REG_ESP, sp)
+            mu.reg_write(UC_X86_REG_EBP, sp + 0x40)
+        elif arch == "arm64":
+            sp = stack_base + STACK_SIZE - 0x100
+            mu.reg_write(UC_ARM64_REG_SP, sp)
+            mu.reg_write(UC_ARM64_REG_LR, sentinel_addr)
+
+        # Apply caller-provided register values
+        mask = 0xFFFFFFFF if arch == "x86" else 0xFFFFFFFFFFFFFFFF
+        for name, val in req.registers.items():
+            reg_const = reg_map.get(name.lower())
             if reg_const is not None:
-                mu.reg_write(reg_const, cursor)
-            mapped_input_buffers.append((spec.register.lower(), cursor, len(payload)))
-            cursor += max(64, ((len(payload) + 15) // 16) * 16)
+                mu.reg_write(reg_const, int(val) & mask)
+
+        # Map dynamic heap region for caller-provided memory buffer inputs
+        mapped_input_buffers: list[tuple[str, int, int]] = []
+        if req.memory_inputs:
+            prepared: list[tuple[str, bytes, int]] = []
+            total_heap = 0
+            for spec in req.memory_inputs[:16]:
+                if spec.hex_bytes:
+                    payload = bytes.fromhex(spec.hex_bytes)
+                elif spec.utf8 is not None:
+                    payload = spec.utf8.encode("utf-8") + b"\x00"
+                else:
+                    payload = b"\x00" * 16
+                slot_size = max(64, _align_up(len(payload), 16))
+                prepared.append((spec.reg.lower(), payload, slot_size))
+                total_heap += slot_size
+
+            heap_map_size = max(0x10000, _align_up(total_heap))
+            heap_base = _find_free_region(occupied, 0x60000000, heap_map_size)
+            mu.mem_map(heap_base, heap_map_size, UC_PROT_ALL)
+            cursor = heap_base
+            for reg_name, payload, slot_size in prepared:
+                mu.mem_write(cursor, payload)
+                reg_const = reg_map.get(reg_name)
+                if reg_const is not None:
+                    mu.reg_write(reg_const, cursor & mask)
+                mapped_input_buffers.append((reg_name, cursor, len(payload)))
+                cursor += slot_size
+    except (UcError, ValueError, OverflowError) as exc:
+        return _error_response(binary_id, req.start_addr, f"Emulator setup failed: {exc}")
 
     def snapshot_regs() -> dict[str, int]:
         return {k: mu.reg_read(v) for k, v in reg_map.items()}
@@ -220,13 +280,19 @@ def emulate_function(
     step_counter = 0
     hit_max = False
     hit_return = False
+    hit_interrupt = False
+    interrupt_num: int | None = None
+    stopped_in_hook = False
 
     def hook_mem_write(uc: Uc, access: int, address: int, size: int, value: int, user_data: object) -> None:
+        if len(pending_mem_writes) >= 16:
+            return
         try:
             old_bytes = bytes(uc.mem_read(address, size))
         except Exception:
             old_bytes = b""
-        new_bytes = int(value & ((1 << (size * 8)) - 1)).to_bytes(size, byteorder="little")
+        byte_ord = "big" if endian == "big" else "little"
+        new_bytes = int(value & ((1 << (size * 8)) - 1)).to_bytes(size, byteorder=byte_ord)
         pending_mem_writes.append(
             MemoryWriteEvent(
                 addr=address,
@@ -237,28 +303,33 @@ def emulate_function(
             )
         )
 
-    def hook_code(uc: Uc, address: int, size: int, user_data: object) -> None:
-        nonlocal step_counter, prev_regs, hit_max, hit_return
+    def hook_intr(uc: Uc, intno: int, user_data: object) -> None:
+        nonlocal hit_interrupt, interrupt_num
+        hit_interrupt = True
+        interrupt_num = intno
+        uc.emu_stop()
 
-        # Flush register deltas from the *previous* instruction now that it completed
+    def hook_code(uc: Uc, address: int, size: int, user_data: object) -> None:
+        nonlocal step_counter, prev_regs, hit_max, hit_return, stopped_in_hook
+
         if trace:
             curr = snapshot_regs()
-            deltas = {
-                k: hex(v) for k, v in curr.items() if prev_regs.get(k) != v
-            }
+            deltas = {k: hex(v) for k, v in curr.items() if prev_regs.get(k) != v}
             trace[-1].reg_deltas = deltas
             if pending_mem_writes:
                 trace[-1].mem_writes.extend(pending_mem_writes)
                 pending_mem_writes.clear()
             prev_regs = curr
 
-        if address == RETURN_SENTINEL:
+        if address == sentinel_addr:
             hit_return = True
+            stopped_in_hook = True
             uc.emu_stop()
             return
 
         if step_counter >= req.max_instructions:
             hit_max = True
+            stopped_in_hook = True
             uc.emu_stop()
             return
 
@@ -280,10 +351,12 @@ def emulate_function(
         step_counter += 1
 
     mu.hook_add(UC_HOOK_MEM_WRITE, hook_mem_write)
+    mu.hook_add(UC_HOOK_INTR, hook_intr)
     mu.hook_add(UC_HOOK_CODE, hook_code)
 
-    stop_addr = req.end_addr if req.end_addr is not None else RETURN_SENTINEL
+    stop_addr = req.end_addr if req.end_addr is not None else sentinel_addr
     error_msg: str | None = None
+    t0 = time.monotonic()
     try:
         mu.emu_start(
             req.start_addr,
@@ -293,23 +366,35 @@ def emulate_function(
         )
     except UcError as exc:
         error_msg = str(exc)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
 
     final_regs = snapshot_regs()
-    if trace:
+    if trace and not stopped_in_hook:
         deltas = {k: hex(v) for k, v in final_regs.items() if prev_regs.get(k) != v}
         trace[-1].reg_deltas = deltas
         if pending_mem_writes:
             trace[-1].mem_writes.extend(pending_mem_writes)
             pending_mem_writes.clear()
 
+    final_pc = final_regs.get("rip") or final_regs.get("eip") or final_regs.get("pc") or 0
+
     if error_msg:
         exit_reason = "error"
-    elif hit_return or final_regs.get("rip") == RETURN_SENTINEL or final_regs.get("eip") == RETURN_SENTINEL or final_regs.get("pc") == RETURN_SENTINEL:
+    elif hit_interrupt:
+        exit_reason = "interrupt"
+        error_msg = f"Stopped at software interrupt / syscall #{interrupt_num}"
+    elif hit_return or final_pc == sentinel_addr:
         exit_reason = "returned"
-    elif hit_max:
+    elif hit_max or step_counter >= req.max_instructions:
         exit_reason = "max_instructions"
-    else:
+    elif req.end_addr is not None and final_pc == req.end_addr:
         exit_reason = "end_addr"
+    elif elapsed_ms >= req.timeout_ms * 0.85:
+        exit_reason = "timeout"
+        error_msg = f"Emulation timed out after {req.timeout_ms}ms."
+    else:
+        exit_reason = "timeout"
+        error_msg = "Emulation stopped before reaching return address."
 
     buffer_snapshots: dict[str, dict[str, str]] = {}
     for reg_name, buf_addr, buf_len in mapped_input_buffers:
