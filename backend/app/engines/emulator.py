@@ -10,6 +10,7 @@ from unicorn import (
     UC_ARCH_MIPS,
     UC_ARCH_X86,
     UC_HOOK_CODE,
+    UC_HOOK_INSN,
     UC_HOOK_INTR,
     UC_HOOK_MEM_WRITE,
     UC_MODE_32,
@@ -21,6 +22,33 @@ from unicorn import (
     UC_PROT_ALL,
     Uc,
     UcError,
+)
+from unicorn.arm_const import (
+    UC_ARM_REG_CPSR,
+    UC_ARM_REG_LR,
+    UC_ARM_REG_PC,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
+    UC_ARM_REG_R3,
+    UC_ARM_REG_R4,
+    UC_ARM_REG_R5,
+    UC_ARM_REG_R6,
+    UC_ARM_REG_R7,
+    UC_ARM_REG_SP,
+)
+from unicorn.mips_const import (
+    UC_MIPS_REG_A0,
+    UC_MIPS_REG_A1,
+    UC_MIPS_REG_A2,
+    UC_MIPS_REG_A3,
+    UC_MIPS_REG_PC,
+    UC_MIPS_REG_RA,
+    UC_MIPS_REG_SP,
+    UC_MIPS_REG_T0,
+    UC_MIPS_REG_T1,
+    UC_MIPS_REG_V0,
+    UC_MIPS_REG_V1,
 )
 from unicorn.arm64_const import (
     UC_ARM64_REG_LR,
@@ -37,6 +65,7 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_X8,
 )
 from unicorn.x86_const import (
+    UC_X86_INS_SYSCALL,
     UC_X86_REG_EAX,
     UC_X86_REG_EBP,
     UC_X86_REG_EBX,
@@ -63,6 +92,7 @@ from unicorn.x86_const import (
 )
 
 from app.engines.disasm import get_capstone
+from app.engines.syscalls import SyscallState, handle_syscall
 from app.models.schemas import EmulateRequest, EmulateResponse, MemoryWriteEvent, TraceStep
 
 MAX_TOTAL_MAPPED_BYTES = 64 * 1024 * 1024  # 64 MB sandbox memory cap
@@ -88,6 +118,20 @@ ARM64_REGS = {
     "x3": UC_ARM64_REG_X3, "x4": UC_ARM64_REG_X4, "x5": UC_ARM64_REG_X5,
     "x6": UC_ARM64_REG_X6, "x7": UC_ARM64_REG_X7, "x8": UC_ARM64_REG_X8,
     "sp": UC_ARM64_REG_SP, "lr": UC_ARM64_REG_LR, "pc": UC_ARM64_REG_PC,
+}
+
+ARM32_REGS = {
+    "r0": UC_ARM_REG_R0, "r1": UC_ARM_REG_R1, "r2": UC_ARM_REG_R2,
+    "r3": UC_ARM_REG_R3, "r4": UC_ARM_REG_R4, "r5": UC_ARM_REG_R5,
+    "r6": UC_ARM_REG_R6, "r7": UC_ARM_REG_R7, "sp": UC_ARM_REG_SP,
+    "lr": UC_ARM_REG_LR, "pc": UC_ARM_REG_PC, "cpsr": UC_ARM_REG_CPSR,
+}
+
+MIPS32_REGS = {
+    "v0": UC_MIPS_REG_V0, "v1": UC_MIPS_REG_V1, "a0": UC_MIPS_REG_A0,
+    "a1": UC_MIPS_REG_A1, "a2": UC_MIPS_REG_A2, "a3": UC_MIPS_REG_A3,
+    "t0": UC_MIPS_REG_T0, "t1": UC_MIPS_REG_T1, "sp": UC_MIPS_REG_SP,
+    "ra": UC_MIPS_REG_RA, "pc": UC_MIPS_REG_PC,
 }
 
 
@@ -136,9 +180,9 @@ def _create_uc(arch: str, endian: str = "little") -> tuple[Uc, dict[str, int]]:
     if arch == "arm64":
         return Uc(UC_ARCH_ARM64, UC_MODE_ARM | end), ARM64_REGS
     if arch == "arm":
-        return Uc(UC_ARCH_ARM, UC_MODE_ARM | end), {}
+        return Uc(UC_ARCH_ARM, UC_MODE_ARM | end), ARM32_REGS
     if arch == "mips":
-        return Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | end), {}
+        return Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | end), MIPS32_REGS
     return Uc(UC_ARCH_X86, UC_MODE_64), X64_REGS
 
 
@@ -165,11 +209,11 @@ def emulate_function(
     req: EmulateRequest,
 ) -> EmulateResponse:
     """Safely micro-emulate a function in Unicorn 2 and record a delta time-travel trace."""
-    if arch not in ("x86_64", "x86", "arm64"):
+    if arch not in ("x86_64", "x86", "arm64", "arm", "mips"):
         return _error_response(
             binary_id,
             req.start_addr,
-            f"Micro-emulation for architecture '{arch}' is not yet supported in V1 (supported: x86_64, x86, arm64).",
+            f"Micro-emulation for architecture '{arch}' is not supported (supported: x86_64, x86, arm64, arm, mips).",
         )
 
     try:
@@ -231,9 +275,17 @@ def emulate_function(
             sp = stack_base + STACK_SIZE - 0x100
             mu.reg_write(UC_ARM64_REG_SP, sp)
             mu.reg_write(UC_ARM64_REG_LR, sentinel_addr)
+        elif arch == "arm":
+            sp = stack_base + STACK_SIZE - 0x100
+            mu.reg_write(UC_ARM_REG_SP, sp)
+            mu.reg_write(UC_ARM_REG_LR, sentinel_addr)
+        elif arch == "mips":
+            sp = stack_base + STACK_SIZE - 0x100
+            mu.reg_write(UC_MIPS_REG_SP, sp)
+            mu.reg_write(UC_MIPS_REG_RA, sentinel_addr)
 
         # Apply caller-provided register values
-        mask = 0xFFFFFFFF if arch == "x86" else 0xFFFFFFFFFFFFFFFF
+        mask = 0xFFFFFFFF if arch in ("x86", "arm", "mips") else 0xFFFFFFFFFFFFFFFF
         for name, val in req.registers.items():
             reg_const = reg_map.get(name.lower())
             if reg_const is not None:
@@ -283,6 +335,7 @@ def emulate_function(
     hit_interrupt = False
     interrupt_num: int | None = None
     stopped_in_hook = False
+    syscall_state = SyscallState(arch=arch, stdin_bytes=req.stdin_utf8.encode("utf-8"))
 
     def hook_mem_write(uc: Uc, access: int, address: int, size: int, value: int, user_data: object) -> None:
         if len(pending_mem_writes) >= 16:
@@ -303,8 +356,25 @@ def emulate_function(
             )
         )
 
+    def hook_syscall_x64(uc: Uc, user_data: object) -> None:
+        nonlocal stopped_in_hook
+        if req.enable_syscalls:
+            handle_syscall(uc, syscall_state, max(0, step_counter - 1))
+            if syscall_state.exited:
+                stopped_in_hook = True
+        else:
+            nonlocal hit_interrupt, interrupt_num
+            hit_interrupt = True
+            interrupt_num = 0x80
+            uc.emu_stop()
+
     def hook_intr(uc: Uc, intno: int, user_data: object) -> None:
-        nonlocal hit_interrupt, interrupt_num
+        nonlocal hit_interrupt, interrupt_num, stopped_in_hook
+        if req.enable_syscalls and ((arch == "x86" and intno == 0x80) or (arch == "arm64" and intno == 2)):
+            handle_syscall(uc, syscall_state, max(0, step_counter - 1))
+            if syscall_state.exited:
+                stopped_in_hook = True
+            return
         hit_interrupt = True
         interrupt_num = intno
         uc.emu_stop()
@@ -352,6 +422,8 @@ def emulate_function(
 
     mu.hook_add(UC_HOOK_MEM_WRITE, hook_mem_write)
     mu.hook_add(UC_HOOK_INTR, hook_intr)
+    if arch == "x86_64":
+        mu.hook_add(UC_HOOK_INSN, hook_syscall_x64, None, 1, 0, UC_X86_INS_SYSCALL)
     mu.hook_add(UC_HOOK_CODE, hook_code)
 
     stop_addr = req.end_addr if req.end_addr is not None else sentinel_addr
@@ -380,6 +452,8 @@ def emulate_function(
 
     if error_msg:
         exit_reason = "error"
+    elif syscall_state.exited:
+        exit_reason = "exited"
     elif hit_interrupt:
         exit_reason = "interrupt"
         error_msg = f"Stopped at software interrupt / syscall #{interrupt_num}"
@@ -414,10 +488,14 @@ def emulate_function(
         start_hex=hex(req.start_addr),
         exit_reason=exit_reason,
         error=error_msg,
+        exit_code=syscall_state.exit_code,
         steps_executed=len(trace),
         initial_registers={k: hex(v) for k, v in initial_regs.items()},
         final_registers={k: hex(v) for k, v in final_regs.items()},
         executed_addresses=list(dict.fromkeys(executed_addrs)),
         buffer_snapshots=buffer_snapshots,
+        stdout=syscall_state.stdout_text,
+        stderr=syscall_state.stderr_text,
+        syscalls=syscall_state.events,
         trace=trace,
     )
