@@ -42,13 +42,13 @@ export function GbaScreen({ frame, running, onRunFrame }: GbaScreenProps) {
         </button>
       </div>
 
-      <div className="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-[500px_1fr]">
+      <div className="grid flex-1 grid-cols-1 gap-4 xl:grid-cols-[420px_1fr]">
         <div className="flex flex-col items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
           <canvas
             ref={canvasRef}
             width={240}
             height={160}
-            className="w-[480px] max-w-full rounded-lg border-2 border-zinc-700 bg-black shadow-2xl"
+            className="w-full max-w-[400px] rounded-lg border-2 border-zinc-700 bg-black shadow-2xl"
             style={{ imageRendering: 'pixelated' }}
           />
           {frame ? (

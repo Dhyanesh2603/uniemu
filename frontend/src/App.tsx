@@ -169,6 +169,7 @@ export default function App() {
     setWsOpen(false);
     setCompareResult(null);
     setGbaFrame(null);
+    setCenterTab('cfg');
     setZ3Constraints([]);
     setZ3TargetRet('');
     setError(null);
@@ -290,8 +291,10 @@ export default function App() {
         setCenterTab('gba');
       } else if (arts.game_rom || arts.embedded_signatures.length > 0 || arts.apk) {
         setLeftTab('artifacts');
+        setCenterTab((prev) => (prev === 'gba' ? 'cfg' : prev));
       } else {
         setLeftTab('functions');
+        setCenterTab((prev) => (prev === 'gba' ? 'cfg' : prev));
       }
 
       const firstExec = ov.sections.find((s) => s.is_executable);
