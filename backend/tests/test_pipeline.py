@@ -11,6 +11,8 @@ from fixtures.build_fixtures import (
     build_crackme_elf,
     build_firmware_bin,
     build_gba_rom,
+    build_hello_syscall_elf,
+    build_packed_stub_elf,
     build_sample_apk,
     build_vault_pe,
 )
@@ -349,4 +351,97 @@ def test_security_and_engine_regressions(tmp_path: Path) -> None:
     ).json()
     assert one_step["steps_executed"] == 1
     assert one_step["trace"][0]["reg_deltas"].get("rax") == "0x1337"
+
+
+def test_v2_linux_syscall_sandbox_stdout_and_exit(tmp_path: Path) -> None:
+    elf_path = build_hello_syscall_elf(tmp_path / "hello_syscall_x64.elf")
+    client = _make_client(tmp_path)
+
+    ov = client.post(
+        "/api/binaries/upload",
+        files={"file": ("hello_syscall_x64.elf", elf_path.read_bytes(), "application/octet-stream")},
+    ).json()
+    emu = client.post(
+        f"/api/binaries/{ov['id']}/emulate",
+        json={"start_addr": ov["entry_point"], "enable_syscalls": True},
+    ).json()
+    assert emu["exit_reason"] == "exited"
+    assert emu["exit_code"] == 0
+    assert "Hello from Universal Emulator Linux Syscall Sandbox!" in emu["stdout"]
+    syscall_names = [s["name"] for s in emu["syscalls"]]
+    assert syscall_names == ["write", "getpid", "exit"]
+
+
+def test_v2_z3_symbolic_solver_math_and_paths(tmp_path: Path) -> None:
+    arm_path = build_arm64_elf(tmp_path / "arm64_demo.elf")
+    elf_path = build_crackme_elf(tmp_path / "crackme_x64.elf")
+    client = _make_client(tmp_path)
+
+    # 1. Solve `(x0 + 7) ^ 0x55 == 0x44` via Z3 SMT -> must mathematically find x0 = 10 and verify in Unicorn!
+    arm_ov = client.post(
+        "/api/binaries/upload",
+        files={"file": ("arm64_demo.elf", arm_path.read_bytes(), "application/octet-stream")},
+    ).json()
+    z3_math = client.post(
+        f"/api/binaries/{arm_ov['id']}/symbolic-solve?start_addr=0x401000&target_return={0x44}"
+    ).json()
+    assert z3_math["solved"] is True
+    assert z3_math["engine"] == "z3-smt"
+    assert z3_math["winning_input"] == 10
+    assert z3_math["verified_in_unicorn"] is True
+
+    # 2. Solve `check_license` path in ELF64 via Z3 -> must find rdi = 42 (0x2a)!
+    elf_ov = client.post(
+        "/api/binaries/upload",
+        files={"file": ("crackme_x64.elf", elf_path.read_bytes(), "application/octet-stream")},
+    ).json()
+    z3_branch = client.post(
+        f"/api/binaries/{elf_ov['id']}/symbolic-solve?start_addr=0x401040&target_return=1"
+    ).json()
+    assert z3_branch["solved"] is True
+    assert z3_branch["winning_input"] == 42
+    assert z3_branch["verified_in_unicorn"] is True
+
+
+def test_v2_gba_arm32_vram_framebuffer_and_live_unpacker(tmp_path: Path) -> None:
+    gba_path = build_gba_rom(tmp_path / "demo_rom.gba")
+    packed_path = build_packed_stub_elf(tmp_path / "packed_stub_x64.elf")
+    client = _make_client(tmp_path)
+
+    # 1. GBA ARM32 ROM Mode 3 VRAM rendering (240x160 RGB555 -> RGBA)
+    gba_ov = client.post(
+        "/api/binaries/upload",
+        files={"file": ("demo_rom.gba", gba_path.read_bytes(), "application/octet-stream")},
+    ).json()
+    assert gba_ov["arch"] == "arm"
+    assert gba_ov["entry_point"] == 0x08000000
+
+    frame = client.post(f"/api/binaries/{gba_ov['id']}/gba/run").json()
+    assert frame["ok"] is True
+    assert frame["width"] == 240
+    assert frame["height"] == 160
+    assert frame["video_mode"] == 3
+    assert frame["non_black_pixels"] == 240 * 160
+    assert frame["halted_at_vblank_loop"] is True
+
+    # 2. Automated W^X OEP Unpacker on self-modifying XOR packed stub
+    packed_ov = client.post(
+        "/api/binaries/upload",
+        files={"file": ("packed_stub_x64.elf", packed_path.read_bytes(), "application/octet-stream")},
+    ).json()
+    unpacked = client.post(f"/api/binaries/{packed_ov['id']}/unpack").json()
+    assert unpacked["unpacked"] is True
+    assert unpacked["oep_addr"] == 0x401080
+    assert unpacked["unpacked_binary"] is not None
+
+    # Emulate the auto-dumped unpacked payload! (mov eax, 0x1337; add rax, rdi; ret)
+    dump_id = unpacked["unpacked_binary"]["id"]
+    dump_entry = unpacked["unpacked_binary"]["entry_point"]
+    emu_dump = client.post(
+        f"/api/binaries/{dump_id}/emulate",
+        json={"start_addr": dump_entry, "registers": {"rdi": 5}},
+    ).json()
+    assert emu_dump["exit_reason"] == "returned"
+    assert int(emu_dump["final_registers"]["rax"], 16) == 0x1337 + 5
+
 

@@ -22,7 +22,10 @@ from app.engines.containers import (
 from app.engines.emulator import emulate_function
 from app.engines.lifter import lift_function_pseudocode
 from app.engines.patcher import preview_patch
+from app.engines.rom_engine import run_gba_rom_frame
 from app.engines.solver import solve_function_input
+from app.engines.symbolic import symbolic_solve_function
+from app.engines.unpacker import detect_oep_and_unpack
 from app.models.schemas import (
     BinaryOverview,
     CallGraphResponse,
@@ -93,7 +96,7 @@ def create_app(db_path: Path | None = None, dist_dir_override: Path | None = Non
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "engine": "deterministic-zero-ai", "version": "1.0.0"}
+        return {"status": "ok", "engine": "deterministic-zero-ai-v2", "version": "2.0.0"}
 
     @app.get("/api/binaries")
     def list_binaries() -> list[dict[str, str]]:
@@ -124,6 +127,8 @@ def create_app(db_path: Path | None = None, dist_dir_override: Path | None = Non
             "crackme_x64.elf",
             "vault_x64.exe",
             "arm64_demo.elf",
+            "hello_syscall_x64.elf",
+            "packed_stub_x64.elf",
             "router_fw.bin",
             "demo_rom.gba",
             "sample_app.apk",
@@ -393,6 +398,73 @@ def create_app(db_path: Path | None = None, dist_dir_override: Path | None = Non
             blocks=cfg.blocks,
             target_return=target_return,
             input_register=input_register,
+        )
+
+    @app.post("/api/binaries/{binary_id}/symbolic-solve")
+    def symbolic_solve_input(
+        binary_id: str,
+        start_addr: str = Query(...),
+        target_return: int | None = Query(default=None),
+        target_block: str | None = Query(default=None),
+        input_register: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        session = store.get_session(binary_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Binary not found.")
+        int_start = parse_address(start_addr)
+        int_block = parse_address(target_block) if target_block else None
+        cfg = session.disasm.functions.get(int_start)
+        if not cfg:
+            raise HTTPException(status_code=404, detail=f"Function at {hex(int_start)} not found.")
+        return symbolic_solve_function(
+            binary_id=binary_id,
+            arch=session.parsed.overview.arch,
+            endian=session.parsed.overview.endian,
+            fmt=session.parsed.overview.format,
+            mapped_sections=_mapped_sections(session, use_patched=True),
+            start_addr=int_start,
+            blocks=cfg.blocks,
+            target_return=target_return,
+            target_block_addr=int_block,
+            input_register=input_register,
+        )
+
+    @app.post("/api/binaries/{binary_id}/unpack")
+    def unpack_binary_oep(
+        binary_id: str,
+        start_addr: str | None = Query(default=None),
+        save_payload: bool = Query(default=True),
+    ) -> dict[str, object]:
+        session = store.get_session(binary_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Binary not found.")
+        entry = parse_address(start_addr) if start_addr else session.parsed.overview.entry_point
+        result = detect_oep_and_unpack(
+            arch=session.parsed.overview.arch,
+            mapped_sections=_mapped_sections(session, use_patched=True),
+            start_addr=entry,
+        )
+        payload = result.pop("payload_bytes", None)
+        unpacked_overview = None
+        if result.get("unpacked") and payload and save_payload:
+            name = sanitize_filename(f"unpacked_{session.parsed.overview.filename}.bin")
+            new_sess = store.add_binary(name, payload)
+            unpacked_overview = new_sess.parsed.overview.model_dump()
+        return {**result, "unpacked_binary": unpacked_overview}
+
+    @app.post("/api/binaries/{binary_id}/gba/run")
+    def run_gba_frame_endpoint(
+        binary_id: str,
+        max_instructions: int = Query(default=150_000, ge=100, le=500_000),
+        key_mask: int = Query(default=0x03FF, ge=0, le=0x03FF),
+    ) -> dict[str, object]:
+        session = store.get_session(binary_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Binary not found.")
+        return run_gba_rom_frame(
+            rom_bytes=session.patched_bytes,
+            max_instructions=max_instructions,
+            key_mask=key_mask,
         )
 
     @app.post("/api/binaries/compare")

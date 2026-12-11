@@ -10,9 +10,11 @@ import struct
 import zipfile
 from pathlib import Path
 from keystone import (
+    KS_ARCH_ARM,
     KS_ARCH_ARM64,
     KS_ARCH_X86,
     KS_MODE_64,
+    KS_MODE_ARM,
     KS_MODE_LITTLE_ENDIAN,
     Ks,
 )
@@ -24,6 +26,8 @@ RODATA_VADDR = 0x402000
 def assemble(code: str, addr: int, arch: str = "x86_64") -> bytes:
     if arch == "arm64":
         ks = Ks(KS_ARCH_ARM64, KS_MODE_LITTLE_ENDIAN)
+    elif arch == "arm":
+        ks = Ks(KS_ARCH_ARM, KS_MODE_ARM | KS_MODE_LITTLE_ENDIAN)
     else:
         ks = Ks(KS_ARCH_X86, KS_MODE_64)
     encoding, _ = ks.asm(code, addr=addr)
@@ -381,25 +385,150 @@ def build_firmware_bin(output_path: Path, embedded_elf: Path) -> Path:
 
 
 def build_gba_rom(output_path: Path) -> Path:
-    """Build a minimal valid Game Boy Advance (.gba) ROM header + ARM entry."""
+    """Build a real ARM32 Game Boy Advance (.gba) ROM that paints Mode 3 240x160 RGB555 VRAM."""
     rom = bytearray(0x400)
-    # Entry branch instruction (ARM32 B +0xBE)
-    rom[0x00:0x04] = b"\x2e\x00\x00\xea"
-    # Game Title (12 bytes @ 0xA0)
+    # 0x08000000: Entry branch skipping the 192-byte Nintendo header to 0x080000C0
+    entry_branch = assemble("b 0x080000c0", 0x08000000, arch="arm")
+    rom[0x00 : len(entry_branch)] = entry_branch
+
+    # Nintendo GBA Header (0xA0..0xBF)
     rom[0xA0:0xAC] = b"UE_GBA_DEMO\x00"
-    # Game Code (4 bytes @ 0xAC) + Maker Code (2 bytes @ 0xB0)
     rom[0xAC:0xB0] = b"UEDE"
     rom[0xB0:0xB2] = b"01"
-    # Fixed value 0x96 @ 0xB2
     rom[0xB2] = 0x96
-    # Header complement checksum @ 0xBD
     chk = 0
     for i in range(0xA0, 0xBD):
         chk = (chk - rom[i]) & 0xFF
     rom[0xBD] = (chk - 0x19) & 0xFF
-    rom[0x100:0x130] = b"Universal Emulator GBA ROM Test Cartridge v1.0\x00\x00"
+
+    # 0x080000C0: Real ARM32 Mode 3 graphics routine!
+    # Sets DISPCNT (0x04000000) = 0x0403 (Mode 3 + BG2), then paints 3 retro RGB555 horizontal bands
+    # across the 240x160 VRAM framebuffer (0x06000000) using 32-bit double-pixel stores, then loops.
+    gba_code = assemble(
+        """
+        mov r0, #0x04000000
+        mov r1, #0x0400
+        orr r1, r1, #0x03
+        strh r1, [r0]
+
+        mov r2, #0x06000000
+        mov r3, #0x03e0
+        orr r3, r3, r3, lsl #16
+        mov r4, #6400
+    .band1:
+        str r3, [r2], #4
+        subs r4, r4, #1
+        bne .band1
+
+        mov r3, #0x7c00
+        orr r3, r3, #0x03e0
+        orr r3, r3, r3, lsl #16
+        mov r4, #6400
+    .band2:
+        str r3, [r2], #4
+        subs r4, r4, #1
+        bne .band2
+
+        mov r3, #0x001f
+        orr r3, r3, #0x7c00
+        orr r3, r3, r3, lsl #16
+        mov r4, #6400
+    .band3:
+        str r3, [r2], #4
+        subs r4, r4, #1
+        bne .band3
+
+    .halt:
+        b .halt
+        """,
+        0x080000C0,
+        arch="arm",
+    )
+    rom[0xC0 : 0xC0 + len(gba_code)] = gba_code
+    rom[0x200:0x230] = b"Universal Emulator GBA Mode3 ARM32 ROM v2.0\x00\x00\x00\x00\x00"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(bytes(rom))
+    return output_path
+
+
+def build_hello_syscall_elf(output_path: Path) -> Path:
+    """Build a Linux x86_64 ELF that executes real sys_write + sys_getpid + sys_exit syscalls."""
+    entry_addr = TEXT_VADDR
+    msg = b"Hello from Universal Emulator Linux Syscall Sandbox!\n"
+    code = assemble(
+        f"""
+        mov rax, 1
+        mov rdi, 1
+        mov rsi, {RODATA_VADDR}
+        mov rdx, {len(msg)}
+        syscall
+        mov rax, 39
+        syscall
+        mov rdi, 0
+        mov rax, 60
+        syscall
+        """,
+        entry_addr,
+    )
+    text_buf = bytearray(b"\x90" * 0x80)
+    text_buf[0 : len(code)] = code
+    raw = _pack_elf64(
+        machine=62,
+        entry_addr=entry_addr,
+        text_data=bytes(text_buf),
+        rodata_data=msg + b"\x00",
+        symbols=[("_start", entry_addr, len(code))],
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(raw)
+    return output_path
+
+
+def build_packed_stub_elf(output_path: Path) -> Path:
+    """Build a self-modifying XOR unpacker ELF that decrypts a hidden function at 0x401080 and jumps to it (OEP)."""
+    stub_addr = TEXT_VADDR
+    oep_addr = TEXT_VADDR + 0x80
+    xor_key = 0x55
+
+    # Hidden payload to be encrypted with XOR 0x55
+    hidden_payload = assemble(
+        """
+        mov eax, 0x1337
+        add rax, rdi
+        ret
+        """,
+        oep_addr,
+    )
+    encrypted = bytes(b ^ xor_key for b in hidden_payload)
+
+    # Unpacker stub: decrypts len(encrypted) bytes in-place at oep_addr, then jumps to oep_addr!
+    stub_code = assemble(
+        f"""
+        mov rsi, {oep_addr}
+        mov rcx, {len(encrypted)}
+    .dec:
+        xor byte ptr [rsi], {xor_key}
+        inc rsi
+        dec rcx
+        jnz .dec
+        jmp {oep_addr}
+        """,
+        stub_addr,
+    )
+
+    text_buf = bytearray(b"\x90" * 0x100)
+    text_buf[0 : len(stub_code)] = stub_code
+    text_buf[0x80 : 0x80 + len(encrypted)] = encrypted
+
+    raw = _pack_elf64(
+        machine=62,
+        entry_addr=stub_addr,
+        text_data=bytes(text_buf),
+        rodata_data=b"UPX-Style XOR Packed Stub Demo (OEP @ 0x401080)\x00",
+        symbols=[("unpack_stub", stub_addr, len(stub_code))],
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(raw)
     return output_path
 
 
@@ -418,10 +547,12 @@ def build_all_fixtures(fixtures_dir: Path | None = None) -> list[Path]:
     elf = build_crackme_elf(out_dir / "crackme_x64.elf")
     pe = build_vault_pe(out_dir / "vault_x64.exe")
     arm = build_arm64_elf(out_dir / "arm64_demo.elf")
+    syscall_elf = build_hello_syscall_elf(out_dir / "hello_syscall_x64.elf")
+    packed_elf = build_packed_stub_elf(out_dir / "packed_stub_x64.elf")
     fw = build_firmware_bin(out_dir / "router_fw.bin", elf)
     gba = build_gba_rom(out_dir / "demo_rom.gba")
     apk = build_sample_apk(out_dir / "sample_app.apk", arm)
-    return [elf, pe, arm, fw, gba, apk]
+    return [elf, pe, arm, syscall_elf, packed_elf, fw, gba, apk]
 
 
 if __name__ == "__main__":
