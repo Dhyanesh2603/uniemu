@@ -7,22 +7,27 @@ import {
   FileCode2,
   FileText,
   FolderOpen,
+  Gamepad2,
   GitBranch,
   GitCompare,
   History,
+  PackageOpen,
   Pause,
   Play,
   Scissors,
   Search,
   Shield,
+  Sigma,
   Sparkles,
   StepBack,
   StepForward,
+  Terminal,
   Trash2,
   Upload,
   Wrench,
   X,
 } from 'lucide-react';
+import { GbaScreen } from './components/GbaScreen';
 import { GraphCanvas } from './components/GraphCanvas';
 import { api, type EmulatePayload } from './services/api';
 import type {
@@ -35,6 +40,7 @@ import type {
   EmulateResponse,
   FunctionCFGResponse,
   FunctionSummary,
+  GbaFrameResponse,
   HexDumpResponse,
   PatchPreviewResponse,
   PatchRecord,
@@ -93,11 +99,16 @@ export default function App() {
   const [solveBanner, setSolveBanner] = useState<string | null>(null);
 
   const [leftTab, setLeftTab] = useState<'functions' | 'sections' | 'strings' | 'patches' | 'artifacts'>('functions');
-  const [centerTab, setCenterTab] = useState<'cfg' | 'synced' | 'callgraph' | 'hex'>('cfg');
+  const [centerTab, setCenterTab] = useState<'cfg' | 'synced' | 'callgraph' | 'hex' | 'gba'>('cfg');
   const [loading, setLoading] = useState(false);
   const [emulating, setEmulating] = useState(false);
   const [solving, setSolving] = useState(false);
   const [applyingPatch, setApplyingPatch] = useState(false);
+  const [unpacking, setUnpacking] = useState(false);
+  const [gbaRunning, setGbaRunning] = useState(false);
+  const [gbaFrame, setGbaFrame] = useState<GbaFrameResponse | null>(null);
+  const [z3TargetRet, setZ3TargetRet] = useState('');
+  const [z3Constraints, setZ3Constraints] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   // Command Palette (Ctrl+K) & Workspace/Compare Modal
@@ -157,6 +168,9 @@ export default function App() {
     setCmdOpen(false);
     setWsOpen(false);
     setCompareResult(null);
+    setGbaFrame(null);
+    setZ3Constraints([]);
+    setZ3TargetRet('');
     setError(null);
   }, []);
 
@@ -251,6 +265,9 @@ export default function App() {
       setPatchPreview(null);
       setBufInput('');
       setCompareResult(null);
+      setGbaFrame(null);
+      setZ3Constraints([]);
+      setZ3TargetRet(ov.filename === 'arm64_demo.elf' ? '0x44' : '');
       setError(null);
       setSolveBanner(null);
       setArg1Input(ov.format === 'PE' ? '0x7a69' : ov.arch === 'arm64' ? '99' : '10');
@@ -268,7 +285,10 @@ export default function App() {
       setCallGraph(cg);
       setPatches(plist);
       setArtifacts(arts);
-      if (arts.game_rom || arts.embedded_signatures.length > 0 || arts.apk) {
+      if (arts.game_rom?.kind === 'GBA_ROM') {
+        setLeftTab('artifacts');
+        setCenterTab('gba');
+      } else if (arts.game_rom || arts.embedded_signatures.length > 0 || arts.apk) {
         setLeftTab('artifacts');
       } else {
         setLeftTab('functions');
@@ -437,6 +457,74 @@ export default function App() {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSymbolicSolve = async () => {
+    if (!overview || !cfg || solving) return;
+    try {
+      setSolving(true);
+      setError(null);
+      setSolveBanner(null);
+      setZ3Constraints([]);
+      setIsPlaying(false);
+      const targetVal = z3TargetRet.trim() ? parseStrictInt(z3TargetRet, 'target_return') : undefined;
+      const res = await api.symbolicSolve(overview.id, cfg.function.addr, targetVal);
+      setZ3Constraints(res.constraints);
+      if (res.solved && res.winning_input_hex) {
+        setBufInput('');
+        setArg1Input(res.winning_input_hex);
+        setSolveBanner(
+          `Z3 SMT SOLVED (${res.paths_explored} paths): ${res.input_register}=${res.winning_input_hex} (${res.winning_input}) · Unicorn ${res.verified_in_unicorn ? 'VERIFIED' : 'checked'}`
+        );
+        if (res.emulation) {
+          setEmulation(res.emulation);
+          setTraceStep(Math.max(0, res.emulation.trace.length - 1));
+        }
+      } else {
+        setSolveBanner(`Z3 UNSAT across ${res.paths_explored} symbolic paths.`);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSolving(false);
+    }
+  };
+
+  const handleUnpackOep = async () => {
+    if (!overview || unpacking) return;
+    try {
+      setUnpacking(true);
+      setError(null);
+      const res = await api.unpackOep(overview.id);
+      if (res.unpacked && res.unpacked_binary) {
+        setSolveBanner(
+          `UNPACKED OEP @ ${res.oep_hex} (${res.dump_size}B decrypted in ${res.steps_executed} steps)`
+        );
+        await hydrateBinary(res.unpacked_binary);
+        setCenterTab('cfg');
+      } else {
+        setError(res.error || 'No Write-then-Execute (OEP) transition detected.');
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUnpacking(false);
+    }
+  };
+
+  const handleRunGbaFrame = async () => {
+    if (!overview || gbaRunning) return;
+    try {
+      setGbaRunning(true);
+      setError(null);
+      const frame = await api.runGbaFrame(overview.id);
+      setGbaFrame(frame);
+      if (!frame.ok && frame.error) setError(frame.error);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setGbaRunning(false);
     }
   };
 
@@ -657,13 +745,13 @@ export default function App() {
             <div className="mb-2 text-xs font-medium text-zinc-500">
               OR LAUNCH A BUILT-IN GOLDEN DEMO BINARY
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
               <button
                 onClick={() => void handleLoadDemo('crackme_x64.elf')}
                 disabled={loading}
                 className="rounded-lg bg-emerald-500 px-3 py-2.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
               >
-                Linux ELF64 (x86_64)
+                Linux ELF64
                 <div className="font-mono text-[10px] opacity-80">crackme_x64.elf</div>
               </button>
               <button
@@ -671,7 +759,7 @@ export default function App() {
                 disabled={loading}
                 className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2.5 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-50"
               >
-                Windows PE64 (x86_64)
+                Windows PE64
                 <div className="font-mono text-[10px] opacity-80">vault_x64.exe</div>
               </button>
               <button
@@ -679,24 +767,40 @@ export default function App() {
                 disabled={loading}
                 className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
               >
-                Embedded ARM64 ELF
+                ARM64 (Z3 Math)
                 <div className="font-mono text-[10px] opacity-80">arm64_demo.elf</div>
               </button>
               <button
-                onClick={() => void handleLoadDemo('router_fw.bin')}
+                onClick={() => void handleLoadDemo('hello_syscall_x64.elf')}
                 disabled={loading}
-                className="rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/15 px-3 py-2.5 text-xs font-semibold text-fuchsia-200 transition hover:bg-fuchsia-500/25 disabled:opacity-50"
+                className="rounded-lg border border-lime-500/40 bg-lime-500/15 px-3 py-2.5 text-xs font-semibold text-lime-200 transition hover:bg-lime-500/25 disabled:opacity-50"
               >
-                IoT Firmware Image
-                <div className="font-mono text-[10px] opacity-80">router_fw.bin</div>
+                Linux Syscalls
+                <div className="font-mono text-[10px] opacity-80">hello_syscall.elf</div>
+              </button>
+              <button
+                onClick={() => void handleLoadDemo('packed_stub_x64.elf')}
+                disabled={loading}
+                className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-2.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+              >
+                Packed XOR (OEP)
+                <div className="font-mono text-[10px] opacity-80">packed_stub.elf</div>
               </button>
               <button
                 onClick={() => void handleLoadDemo('demo_rom.gba')}
                 disabled={loading}
                 className="rounded-lg border border-violet-500/40 bg-violet-500/15 px-3 py-2.5 text-xs font-semibold text-violet-200 transition hover:bg-violet-500/25 disabled:opacity-50"
               >
-                GBA ROM Cartridge
+                GBA Mode3 ROM
                 <div className="font-mono text-[10px] opacity-80">demo_rom.gba</div>
+              </button>
+              <button
+                onClick={() => void handleLoadDemo('router_fw.bin')}
+                disabled={loading}
+                className="rounded-lg border border-fuchsia-500/40 bg-fuchsia-500/15 px-3 py-2.5 text-xs font-semibold text-fuchsia-200 transition hover:bg-fuchsia-500/25 disabled:opacity-50"
+              >
+                IoT Firmware
+                <div className="font-mono text-[10px] opacity-80">router_fw.bin</div>
               </button>
               <button
                 onClick={() => void handleLoadDemo('sample_app.apk')}
@@ -871,6 +975,14 @@ export default function App() {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            onClick={() => void handleUnpackOep()}
+            disabled={unpacking}
+            className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+            title="Detect Write-then-Execute Original Entry Point (OEP) and dump unpacked payload"
+          >
+            <PackageOpen className="h-3.5 w-3.5" /> {unpacking ? 'Unpacking...' : 'Auto-Unpack (OEP)'}
+          </button>
           <button
             onClick={() => void handleOpenWorkspaces()}
             className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
@@ -1191,10 +1303,28 @@ export default function App() {
                 </span>
               )}
             </button>
+            {artifacts?.game_rom?.kind === 'GBA_ROM' && (
+              <button
+                onClick={() => setCenterTab('gba')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium ${
+                  centerTab === 'gba'
+                    ? 'bg-violet-500/25 text-violet-200'
+                    : 'text-violet-400 hover:text-violet-200'
+                }`}
+              >
+                <Gamepad2 className="h-3.5 w-3.5" /> GBA VRAM Screen
+              </button>
+            )}
           </div>
 
           <div className="min-h-0 flex-1 overflow-hidden">
-            {centerTab === 'synced' ? (
+            {centerTab === 'gba' ? (
+              <GbaScreen
+                frame={gbaFrame}
+                running={gbaRunning}
+                onRunFrame={() => void handleRunGbaFrame()}
+              />
+            ) : centerTab === 'synced' ? (
               !cfg ? (
                 <div className="flex h-full items-center justify-center p-6 text-xs text-zinc-500">
                   No function selected or no executable code disassembled for this binary.
@@ -1528,7 +1658,24 @@ export default function App() {
               className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
               title="Deterministically extract constants & solve input in Unicorn 2"
             >
-              <Sparkles className="h-3.5 w-3.5" /> {solving ? 'Solving...' : 'Auto-Solve Input'}
+              <Sparkles className="h-3.5 w-3.5" /> {solving ? 'Solving...' : 'Auto-Solve'}
+            </button>
+            <label className="flex items-center gap-1 font-mono text-xs text-zinc-400" title="Optional target return value for Z3 SMT solver (e.g. 0x44 or 1)">
+              ret=
+              <input
+                value={z3TargetRet}
+                onChange={(e) => setZ3TargetRet(e.target.value)}
+                placeholder="any!=0"
+                className="w-16 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-zinc-100"
+              />
+            </label>
+            <button
+              onClick={() => void handleSymbolicSolve()}
+              disabled={!cfg || emulating || solving}
+              className="inline-flex items-center gap-1.5 rounded-md border border-cyan-500/50 bg-cyan-500/15 px-2.5 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40"
+              title="Solve algebraic & branch path constraints mathematically via Z3 SMT Solver"
+            >
+              <Sigma className="h-3.5 w-3.5" /> Z3 Symbolic
             </button>
             {solveBanner && (
               <span className="rounded bg-amber-500/20 px-2 py-0.5 font-mono text-[11px] text-amber-200">
@@ -1643,9 +1790,40 @@ export default function App() {
 
               <div className="min-w-0">
                 <div className="mb-1.5 text-[11px] font-semibold text-zinc-400">
-                  STEP MEMORY WRITES &amp; BUFFER SNAPSHOTS
+                  STDOUT, SYSCALLS, Z3 CONSTRAINTS &amp; MEMORY WRITES
                 </div>
                 <div className="space-y-1.5 rounded border border-zinc-800 bg-zinc-950/70 p-2 text-[11px]">
+                  {emulation.stdout && (
+                    <div className="rounded border border-lime-500/40 bg-lime-500/10 p-1.5 text-lime-200">
+                      <div className="mb-0.5 flex items-center gap-1 font-semibold text-lime-300">
+                        <Terminal className="h-3 w-3" /> STDOUT
+                        {typeof emulation.exit_code === 'number' && ` (exit ${emulation.exit_code})`}
+                      </div>
+                      <pre className="whitespace-pre-wrap">{emulation.stdout}</pre>
+                    </div>
+                  )}
+                  {emulation.syscalls && emulation.syscalls.length > 0 && (
+                    <div className="rounded border border-sky-500/30 bg-sky-500/10 p-1.5 text-sky-200">
+                      <div className="mb-0.5 font-semibold text-sky-300">
+                        SYSCALL TRACE ({emulation.syscalls.length})
+                      </div>
+                      {emulation.syscalls.map((sc, i) => (
+                        <div key={i}>
+                          #{sc.number} {sc.name}({sc.detail}) → {sc.return_value}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {z3Constraints.length > 0 && (
+                    <div className="rounded border border-cyan-500/30 bg-cyan-500/10 p-1.5 text-cyan-200">
+                      <div className="mb-0.5 font-semibold text-cyan-300">Z3 SMT CONSTRAINTS</div>
+                      {z3Constraints.map((c, i) => (
+                        <div key={i} className="break-all">
+                          • {c}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {emulation.buffer_snapshots && Object.keys(emulation.buffer_snapshots).length > 0 && (
                     <div className="rounded border border-emerald-500/30 bg-emerald-500/10 p-1.5 text-emerald-200">
                       {Object.entries(emulation.buffer_snapshots).map(([reg, snap]) => (
@@ -1662,7 +1840,11 @@ export default function App() {
                       </div>
                     ))
                   ) : (
-                    <span className="text-zinc-500">No memory writes on this instruction.</span>
+                    !emulation.stdout &&
+                    !emulation.syscalls?.length &&
+                    !z3Constraints.length && (
+                      <span className="text-zinc-500">No memory writes on this instruction.</span>
+                    )
                   )}
                 </div>
               </div>

@@ -136,16 +136,29 @@ export interface TraceStep {
   mem_writes: MemoryWriteEvent[];
 }
 
+export interface SyscallEvent {
+  step: number;
+  number: number;
+  name: string;
+  args: string[];
+  return_value: string;
+  detail: string;
+}
+
 export interface EmulateResponse {
   binary_id: string;
   start_hex: string;
-  exit_reason: 'returned' | 'end_addr' | 'max_instructions' | 'timeout' | 'interrupt' | 'error';
+  exit_reason: 'returned' | 'exited' | 'end_addr' | 'max_instructions' | 'timeout' | 'interrupt' | 'error';
   error?: string | null;
+  exit_code?: number | null;
   steps_executed: number;
   initial_registers: Record<string, string>;
   final_registers: Record<string, string>;
   executed_addresses: string[];
   buffer_snapshots?: Record<string, { addr_hex: string; hex: string; ascii: string }>;
+  stdout?: string;
+  stderr?: string;
+  syscalls?: SyscallEvent[];
   trace: TraceStep[];
 }
 
@@ -256,4 +269,45 @@ export interface CompareResponse {
     base_insns: number;
     target_insns: number;
   }[];
+}
+
+export interface SymbolicSolveResponse {
+  solved: boolean;
+  engine: string;
+  input_register: string;
+  return_register: string;
+  paths_explored: number;
+  path_blocks?: string[];
+  constraints: string[];
+  winning_input: number | null;
+  winning_input_hex: string | null;
+  verified_in_unicorn: boolean;
+  emulation: EmulateResponse | null;
+}
+
+export interface UnpackResponse {
+  unpacked: boolean;
+  oep_addr: number | null;
+  oep_hex: string | null;
+  dump_start_hex?: string;
+  dump_size?: number;
+  steps_executed: number;
+  written_byte_count: number;
+  error?: string | null;
+  unpacked_binary?: BinaryOverview | null;
+}
+
+export interface GbaFrameResponse {
+  ok: boolean;
+  error?: string | null;
+  width: number;
+  height: number;
+  steps_executed: number;
+  halted_at_vblank_loop: boolean;
+  dispcnt_hex: string;
+  video_mode: number;
+  non_black_pixels: number;
+  rgba_base64: string;
+  registers: Record<string, string>;
+  memory_map: { region: string; start: string; size: string }[];
 }

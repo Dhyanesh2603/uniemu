@@ -8,17 +8,22 @@ import type {
   EmulateResponse,
   FunctionCFGResponse,
   FunctionSummary,
+  GbaFrameResponse,
   HexDumpResponse,
   PatchPreviewResponse,
   PatchRecord,
   PseudocodeLine,
   SolveResponse,
+  SymbolicSolveResponse,
+  UnpackResponse,
 } from '../types';
 
 export interface EmulatePayload {
   start_addr: number;
   registers: Record<string, number>;
   memory_inputs?: { register: string; utf8?: string; hex_bytes?: string }[];
+  stdin_utf8?: string;
+  enable_syscalls?: boolean;
   max_instructions?: number;
   use_patched?: boolean;
 }
@@ -185,5 +190,25 @@ export const api = {
       `/api/binaries/compare?base_id=${encodeURIComponent(baseId)}&target_id=${encodeURIComponent(targetId)}`,
       { method: 'POST' }
     );
+  },
+
+  symbolicSolve(
+    id: string,
+    startAddr: number,
+    targetReturn?: number
+  ): Promise<SymbolicSolveResponse> {
+    const q = new URLSearchParams({ start_addr: `0x${startAddr.toString(16)}` });
+    if (targetReturn !== undefined) q.set('target_return', String(targetReturn));
+    return jsonFetch<SymbolicSolveResponse>(`/api/binaries/${id}/symbolic-solve?${q.toString()}`, {
+      method: 'POST',
+    });
+  },
+
+  unpackOep(id: string): Promise<UnpackResponse> {
+    return jsonFetch<UnpackResponse>(`/api/binaries/${id}/unpack`, { method: 'POST' });
+  },
+
+  runGbaFrame(id: string): Promise<GbaFrameResponse> {
+    return jsonFetch<GbaFrameResponse>(`/api/binaries/${id}/gba/run`, { method: 'POST' });
   },
 };
