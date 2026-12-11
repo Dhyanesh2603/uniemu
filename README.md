@@ -1,8 +1,8 @@
-# Universal Emulator
+# Universal Emulator (v2.0)
 
-**100% Pure Deterministic Binary Analysis, Time-Travel Emulation & Live Patching Workbench (Zero-AI).**
+**100% Pure Deterministic Binary Analysis, Syscall Sandbox, Z3 Symbolic Solver, GBA ARM32 VRAM Emulator & Time-Travel Patching Workbench (Zero-AI).**
 
-Drop any compiled executable (`ELF`, `PE`, `Mach-O`, or raw machine code) to inspect sections & Shannon entropy, disassemble multi-architecture functions (`x86_64`, `x86`, `ARM64`), explore interactive Control-Flow & Call Graphs, inspect deterministic C-like pseudocode, micro-emulate functions safely in **Unicorn Engine 2** with a step-by-step **Time-Travel Delta Trace**, and assemble/verify live binary patches via **Keystone Engine**.
+Drop any compiled executable (`ELF`, `PE`, `Mach-O`, `Android APK`, `IoT Firmware .bin`, `GBA/NES ROM`, or raw machine code) to inspect sections & Shannon entropy, disassemble multi-architecture functions (`x86_64`, `x86`, `ARM64`, `ARM32`, `MIPS32`), explore interactive Control-Flow & Call Graphs, lift deterministic pseudocode, emulate functions & Linux syscalls (`write`/`read`/`exit`) safely in **Unicorn Engine 2**, solve algebraic & branch path constraints mathematically via **Z3 SMT**, unpack self-modifying binaries via **W^X OEP detection**, render live **GBA Mode 3 240×160 VRAM** frames, and assemble/verify live binary patches via **Keystone Engine**.
 
 <!-- living-docs:architecture:start -->
 ## Architecture
@@ -29,7 +29,7 @@ flowchart TD
 | `GET` | `/api/health` | Engine health & version check |
 | `GET` | `/api/binaries` | List uploaded binaries in `.ueproj` SQLite store |
 | `POST` | `/api/binaries/upload` | Ingest binary (`ELF`, `PE`, `Mach-O`, `RAW`) via LIEF + Capstone |
-| `POST` | `/api/binaries/demo` | Load golden demo (`crackme_x64.elf`, `vault_x64.exe`, `arm64_demo.elf`, `router_fw.bin`, `demo_rom.gba`, `sample_app.apk`) |
+| `POST` | `/api/binaries/demo` | Load golden demo (`crackme_x64.elf`, `vault_x64.exe`, `arm64_demo.elf`, `hello_syscall_x64.elf`, `packed_stub_x64.elf`, `demo_rom.gba`, `router_fw.bin`, `sample_app.apk`) |
 | `GET` | `/api/binaries/{binary_id}/overview` | Metadata, mitigations, sections + entropy, imports, strings |
 | `GET` | `/api/binaries/{binary_id}/functions` | Discovered functions & caller/callee metadata |
 | `GET` | `/api/binaries/{binary_id}/functions/{addr}/cfg` | Basic blocks, instructions, and CFG edges |
@@ -41,6 +41,9 @@ flowchart TD
 | `POST` | `/api/binaries/{binary_id}/carve` | Carve embedded ELF/PE binary from firmware offset straight into workbench |
 | `POST` | `/api/binaries/{binary_id}/extract-apk-lib` | Extract native `.so` library from Android APK straight into workbench |
 | `POST` | `/api/binaries/{binary_id}/solve` | Deterministic constant extraction + Unicorn 2 input auto-solver |
+| `POST` | `/api/binaries/{binary_id}/symbolic-solve` | Z3 SMT symbolic execution & path constraint solver + Unicorn verification |
+| `POST` | `/api/binaries/{binary_id}/unpack` | Automated Write-then-Execute (W^X) OEP unpacker & payload dumper |
+| `POST` | `/api/binaries/{binary_id}/gba/run` | Execute GBA ARM32 ROM in Unicorn & render live 240×160 Mode 3 RGB555 VRAM |
 | `POST` | `/api/binaries/compare` | Structural function-level binary-to-binary diff |
 | `GET` | `/api/binaries/{binary_id}/report` | Download Markdown Binary Audit Report |
 | `POST` | `/api/binaries/{binary_id}/emulate` | Run function in Unicorn 2 (with optional memory buffers) & return delta time-travel trace |

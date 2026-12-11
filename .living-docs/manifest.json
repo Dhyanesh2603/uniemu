@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-10T18:05:00.196Z",
+  "generatedAt": "2026-12-10T18:13:44.592Z",
   "project": {
     "name": "universal-emulator",
     "description": "",
@@ -81,6 +81,12 @@
       "framework": "Python Web"
     },
     {
+      "method": "POST",
+      "path": "/api/binaries/{binary_id}/gba/run",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
       "method": "GET",
       "path": "/api/binaries/{binary_id}/hex",
       "source": "backend/app/main.py",
@@ -125,6 +131,18 @@
     {
       "method": "POST",
       "path": "/api/binaries/{binary_id}/solve",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/{binary_id}/symbolic-solve",
+      "source": "backend/app/main.py",
+      "framework": "Python Web"
+    },
+    {
+      "method": "POST",
+      "path": "/api/binaries/{binary_id}/unpack",
       "source": "backend/app/main.py",
       "framework": "Python Web"
     },
