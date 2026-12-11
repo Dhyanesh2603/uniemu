@@ -157,6 +157,8 @@ class EmulateRequest(BaseModel):
     end_addr: int | None = Field(default=None, ge=0)
     registers: dict[str, int] = Field(default_factory=dict)
     memory_inputs: list[MemoryInputSpec] = Field(default_factory=list, max_length=16)
+    stdin_utf8: str = Field(default="", max_length=4096)
+    enable_syscalls: bool = True
     max_instructions: int = Field(default=5000, ge=1, le=20_000)
     timeout_ms: int = Field(default=3000, ge=50, le=10_000)
     use_patched: bool = True
@@ -195,13 +197,17 @@ class TraceStep(BaseModel):
 class EmulateResponse(BaseModel):
     binary_id: str
     start_hex: str
-    exit_reason: Literal["returned", "end_addr", "max_instructions", "timeout", "interrupt", "error"]
+    exit_reason: Literal["returned", "exited", "end_addr", "max_instructions", "timeout", "interrupt", "error"]
     error: str | None = None
+    exit_code: int | None = None
     steps_executed: int
     initial_registers: dict[str, str]
     final_registers: dict[str, str]
     executed_addresses: list[str]
     buffer_snapshots: dict[str, dict[str, str]] = Field(default_factory=dict)
+    stdout: str = ""
+    stderr: str = ""
+    syscalls: list[dict[str, object]] = Field(default_factory=list)
     trace: list[TraceStep]
 
 

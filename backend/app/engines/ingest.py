@@ -336,9 +336,17 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
     else:
         fmt = "RAW"
         ent = shannon_entropy(raw_bytes)
+        if filename.lower().endswith(".gba") and len(raw_bytes) >= 0xC0:
+            arch = "arm"
+            bits = 32
+            image_base = 0x08000000
+            entry_point = 0x08000000
+            sec_name = ".gba_rom"
+        else:
+            sec_name = ".raw"
         sections.append(
             SectionInfo(
-                name=".raw",
+                name=sec_name,
                 vaddr=entry_point,
                 vaddr_hex=hex(entry_point),
                 offset=0,
@@ -350,8 +358,8 @@ def ingest_binary(binary_id: str, filename: str, raw_bytes: bytes) -> ParsedBina
                 is_packed_suspect=ent >= 7.2,
             )
         )
-        section_bytes[".raw"] = (entry_point, 0, raw_bytes)
-        strings.extend(extract_strings(".raw", entry_point, 0, raw_bytes))
+        section_bytes[sec_name] = (entry_point, 0, raw_bytes)
+        strings.extend(extract_strings(sec_name, entry_point, 0, raw_bytes))
 
     if entry_point and entry_point not in seen_sym_addrs:
         symbols.insert(
